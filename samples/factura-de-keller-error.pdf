@@ -1,0 +1,55 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 1 /Kids [3 0 R] >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>
+endobj
+4 0 obj
+<< /Length 1264 >>
+stream
+BT /F1 11 Tf 48 800 Td (FACTURA FICTICIA  ·  NO PAGAR  ·  DOCUMENTO DE PRUEBA) Tj ET
+BT /F1 11 Tf 48 778 Td (*** ERROR DELIBERADO EN EL TOTAL ***) Tj ET
+BT /F1 11 Tf 48 762 Td (FIKTIV – DER TOTAL IST ABSICHTLICH FALSCH) Tj ET
+BT /F1 11 Tf 48 746 Td () Tj ET
+BT /F1 11 Tf 48 730 Td (Keller Druck GmbH) Tj ET
+BT /F1 11 Tf 48 714 Td (Industriestrasse 9) Tj ET
+BT /F1 11 Tf 48 698 Td (8400 Winterthur) Tj ET
+BT /F1 11 Tf 48 682 Td (Schweiz) Tj ET
+BT /F1 11 Tf 48 666 Td () Tj ET
+BT /F1 11 Tf 48 650 Td (Rechnung Nr. KD-500) Tj ET
+BT /F1 11 Tf 48 634 Td (Datum: 21.11.2026) Tj ET
+BT /F1 11 Tf 48 618 Td () Tj ET
+BT /F1 11 Tf 48 602 Td (Drucksachen                       CHF 500.00) Tj ET
+BT /F1 11 Tf 48 586 Td () Tj ET
+BT /F1 11 Tf 48 570 Td (Netto                             CHF 500.00) Tj ET
+BT /F1 11 Tf 48 554 Td (MWST 8.1%                         CHF  40.50) Tj ET
+BT /F1 11 Tf 48 538 Td (Total                             CHF 999.00) Tj ET
+BT /F1 11 Tf 48 522 Td () Tj ET
+BT /F1 11 Tf 48 506 Td (El total correcto sería 540.50.) Tj ET
+BT /F1 11 Tf 48 490 Td (El 999.00 está mal a propósito) Tj ET
+BT /F1 11 Tf 48 474 Td (para probar la columna Revisar.) Tj ET
+BT /F1 11 Tf 48 458 Td () Tj ET
+BT /F1 11 Tf 48 442 Td (No pagues esta factura: es inventada.) Tj ET
+
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000241 00000 n 
+0000001557 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+1652
+%%EOF

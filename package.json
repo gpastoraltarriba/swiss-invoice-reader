@@ -1,0 +1,13 @@
+{
+  "name": "facturas-en-orden",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Lee facturas que llegan a Gmail, las guarda en Drive y las apunta en una hoja de cálculo.",
+  "scripts": {
+    "test": "node --test",
+    "muestras": "node scripts/generar-muestras.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

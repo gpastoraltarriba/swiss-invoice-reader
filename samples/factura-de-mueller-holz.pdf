@@ -1,0 +1,55 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 1 /Kids [3 0 R] >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>
+endobj
+4 0 obj
+<< /Length 1304 >>
+stream
+BT /F1 11 Tf 48 800 Td (FACTURA FICTICIA  ·  NO PAGAR  ·  DOCUMENTO DE PRUEBA) Tj ET
+BT /F1 11 Tf 48 778 Td (FIKTIVE RECHNUNG – NICHT ZUR ZAHLUNG) Tj ET
+BT /F1 11 Tf 48 762 Td () Tj ET
+BT /F1 11 Tf 48 746 Td (Müller Holz AG) Tj ET
+BT /F1 11 Tf 48 730 Td (Bahnhofstrasse 12) Tj ET
+BT /F1 11 Tf 48 714 Td (8001 Zürich) Tj ET
+BT /F1 11 Tf 48 698 Td (Schweiz) Tj ET
+BT /F1 11 Tf 48 682 Td () Tj ET
+BT /F1 11 Tf 48 666 Td (Rechnung Nr. 2026-0142) Tj ET
+BT /F1 11 Tf 48 650 Td (Datum: 05.11.2026) Tj ET
+BT /F1 11 Tf 48 634 Td () Tj ET
+BT /F1 11 Tf 48 618 Td (Pos  Beschreibung                     Betrag) Tj ET
+BT /F1 11 Tf 48 602 Td (1    Eichenbretter, 20 m2           CHF 1'000.00) Tj ET
+BT /F1 11 Tf 48 586 Td () Tj ET
+BT /F1 11 Tf 48 570 Td (Nettobetrag                        CHF 1'000.00) Tj ET
+BT /F1 11 Tf 48 554 Td (MWST 8.1%                          CHF    81.00) Tj ET
+BT /F1 11 Tf 48 538 Td (Total                              CHF 1'081.00) Tj ET
+BT /F1 11 Tf 48 522 Td () Tj ET
+BT /F1 11 Tf 48 506 Td (Zahlbar innert 30 Tagen.) Tj ET
+BT /F1 11 Tf 48 490 Td (IBAN inventado: CH00 0000 0000 0000 0000 0) Tj ET
+BT /F1 11 Tf 48 474 Td () Tj ET
+BT /F1 11 Tf 48 458 Td (Esta factura es inventada para probar el programa.) Tj ET
+BT /F1 11 Tf 48 442 Td (No existe la empresa y no hay que pagarla.) Tj ET
+
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000241 00000 n 
+0000001597 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+1692
+%%EOF

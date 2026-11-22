@@ -1,0 +1,206 @@
+'use strict';
+
+// Menú, instalación y activador.
+// La primera vez, en el desplegable de funciones del editor, ejecuta solo setup.
+// Después usa el menú «Facturas en orden» de la hoja. No hace falta volver aquí.
+
+var COLOR_REVISION = '#F4C7C3';
+var COLOR_NORMAL = '#ffffff';
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('Facturas en orden')
+    .addItem('Procesar ahora', 'procesarAhora')
+    .addItem('Revisar configuración', 'revisarConfiguracion')
+    .addSeparator()
+    .addItem('Instalar activador (cada 5 min)', 'instalarActivador')
+    .addItem('Quitar activador', 'quitarActivador')
+    .addToUi();
+}
+
+function onEdit(e) {
+  try {
+    if (!e || !e.range) return;
+    var hoja = e.range.getSheet();
+    if (hoja.getName() !== 'Facturas') return;
+    if (e.range.getColumn() !== 13 || e.range.getRow() < 2) return;
+    if (e.range.getNumRows() !== 1 || e.range.getNumColumns() !== 1) return;
+    pintarFila(hoja, e.range.getRow(), valorRevisar(e.range.getValue()));
+  } catch (err) {
+    Logger.log('onEdit: ' + err);
+  }
+}
+
+function setup() {
+  var libro = libroActivo();
+  if (!libro) {
+    avisarUi('setup', 'Abre la hoja de cálculo (no solo el editor) y vuelve a ejecutar setup. El script tiene que estar unido a esa hoja.');
+    return;
+  }
+  PropertiesService.getScriptProperties().setProperty('ID_HOJA', libro.getId());
+  asegurarHojaFacturas(libro);
+  asegurarHojaConfig(libro);
+  asegurarHojaRegistro(libro);
+
+  var idEnHoja = leerValorConfig(libro, 'Id de la hoja');
+  var esCopia = !!(idEnHoja && idEnHoja !== libro.getId());
+  if (esCopia) ponerValorConfig(libro, 'Id de la carpeta', '', false);
+  ponerValorConfig(libro, 'Id de la hoja', libro.getId(), false);
+
+  var config = leerConfig();
+  if (esCopia) config.idCarpeta = '';
+  var carpeta = asegurarCarpetaRaiz(config, { forzarNueva: esCopia, tituloHoja: libro.getName() });
+  ponerValorConfig(libro, 'Id de la carpeta', carpeta.getId(), false);
+  if (carpeta.getName() !== config.nombreCarpeta) {
+    ponerValorConfig(libro, 'Nombre de la carpeta', carpeta.getName(), false);
+    config.nombreCarpeta = carpeta.getName();
+  }
+
+  asegurarEtiqueta(config.etiquetaProcesadas);
+  asegurarEtiqueta(config.etiquetaError);
+  quitarActivadorSilencioso();
+  ScriptApp.newTrigger('procesarBandeja').timeBased().everyMinutes(5).create();
+
+  var clave = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
+  var lineas = [
+    'Hoja, carpeta, etiquetas y activador de 5 minutos: listos.',
+    'Carpeta de Drive: ' + carpeta.getName()
+  ];
+  if (esCopia) {
+    lineas.push('Esta hoja es una copia. He creado una carpeta nueva para no mezclar los archivos con el cliente anterior.');
+    lineas.push('Antes de usarla con otro cliente, cambia en Config el nombre de la carpeta, las etiquetas y la búsqueda de Gmail, borra el id de la carpeta y vuelve a ejecutar setup.');
+  }
+  if (!consultaIncluyeEtiqueta(config.consultaGmail, config.etiquetaProcesadas)) {
+    lineas.push('Ojo: la búsqueda de Gmail no contiene -label:' + config.etiquetaProcesadas + '. Cámbiala en la pestaña Config.');
+  }
+  if (!clave || !String(clave).trim()) {
+    lineas.push('Falta la clave. En el editor: engranaje → Propiedades del script → añade GEMINI_API_KEY. Hasta entonces el activador no podrá leer facturas.');
+  } else {
+    lineas.push('La clave de Gemini está guardada. No la muestro aquí.');
+  }
+  lineas.push('Recarga la hoja para ver el menú. Luego reenvía una factura a esta cuenta y pulsa Facturas en orden → Procesar ahora.');
+  registrar('INFO', 'setup terminado. Carpeta «' + carpeta.getName() + '». Copia: ' + (esCopia ? 'sí' : 'no') + '.');
+  avisarUi('Facturas en orden', lineas.join('\n'));
+}
+
+function procesarAhora() {
+  var resumen = procesarBandeja();
+  avisarUi('Procesar ahora', textoResumen(resumen));
+}
+
+function revisarConfiguracion() {
+  var libro = obtenerLibro();
+  if (!libro.getSheetByName('Config')) {
+    avisarUi('Configuración', 'Todavía no está la pestaña Config. Ejecuta setup una vez.');
+    return;
+  }
+  var config = leerConfig();
+  var clave = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
+  var triggers = ScriptApp.getProjectTriggers();
+  var activo = false;
+  for (var i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'procesarBandeja') activo = true;
+  }
+  var carpetaTxt;
+  if (config.idCarpeta) {
+    try {
+      carpetaTxt = DriveApp.getFolderById(config.idCarpeta).getName() + ' (encontrada)';
+    } catch (e) {
+      carpetaTxt = config.nombreCarpeta + ' (el id guardado no se abre; ejecuta setup)';
+    }
+  } else {
+    carpetaTxt = config.nombreCarpeta + ' (aún sin crear; ejecuta setup)';
+  }
+  var lineas = [
+    clave && String(clave).trim()
+      ? 'Clave de Gemini: guardada (no te la muestro).'
+      : 'Clave de Gemini: FALTA. Propiedades del script → GEMINI_API_KEY.',
+    'Modelo: ' + config.modeloGemini,
+    'Carpeta: ' + carpetaTxt,
+    'Etiqueta de hechas: ' + config.etiquetaProcesadas,
+    'Etiqueta de error: ' + config.etiquetaError,
+    'Búsqueda: ' + config.consultaGmail,
+    consultaIncluyeEtiqueta(config.consultaGmail, config.etiquetaProcesadas)
+      ? 'La búsqueda excluye la etiqueta de hechas.'
+      : 'La búsqueda NO excluye la etiqueta de hechas. Corrígelo en Config.',
+    'Umbral de confianza: ' + config.umbralConfianza,
+    'Tolerancia: ' + config.tolerancia,
+    'Tipos MWST: ' + config.tiposPermitidos.join(', '),
+    'Máximo por pasada: ' + config.maxPorEjecucion + '. Máximo por día: ' + config.maxPorDia,
+    'Pausa entre facturas: ' + config.pausaEntreLlamadasMs + ' ms. Intentos: ' + config.intentosGemini,
+    'Comprobar el mes: ' + (config.comprobarMes ? 'sí' : 'no'),
+    'Imágenes por debajo de ' + config.umbralImagenBytes + ' bytes se ignoran. Tope de archivo: ' + config.maxMb + ' MB.',
+    'Avisos a: ' + (config.emailAvisos || '(nadie)'),
+    'Activador cada 5 min: ' + (activo ? 'instalado' : 'no instalado')
+  ];
+  avisarUi('Configuración', lineas.join('\n'));
+}
+
+function instalarActivador() {
+  quitarActivadorSilencioso();
+  ScriptApp.newTrigger('procesarBandeja').timeBased().everyMinutes(5).create();
+  avisarUi('Activador', 'Listo. Miraré el correo cada 5 minutos.');
+}
+
+function quitarActivador() {
+  var n = quitarActivadorSilencioso();
+  avisarUi('Activador', n ? 'He quitado el activador. Ya no miro el correo solo. Puedes seguir usando Procesar ahora.' : 'No había ningún activador instalado.');
+}
+
+function quitarActivadorSilencioso() {
+  var triggers = ScriptApp.getProjectTriggers();
+  var n = 0;
+  for (var i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'procesarBandeja') {
+      ScriptApp.deleteTrigger(triggers[i]);
+      n++;
+    }
+  }
+  return n;
+}
+
+function libroActivo() {
+  try {
+    return SpreadsheetApp.getActiveSpreadsheet();
+  } catch (e) {
+    return null;
+  }
+}
+
+function avisarUi(titulo, mensaje) {
+  Logger.log(titulo + ' — ' + mensaje);
+  try {
+    SpreadsheetApp.getUi().alert(titulo, mensaje, SpreadsheetApp.getUi().ButtonSet.OK);
+  } catch (e) {
+    // Desde el editor no hay ventana. El texto queda en el registro de ejecución.
+  }
+}
+
+function textoResumen(resumen) {
+  if (!resumen) return 'No hay resultado.';
+  if (resumen.ocupado) return 'Otra pasada estaba en curso. No he hecho nada. Espera un minuto y vuelve a intentarlo.';
+  if (resumen.sinClave) return 'Falta GEMINI_API_KEY en las propiedades del script. Sin esa clave no puedo leer facturas.';
+  var lineas = [
+    'Facturas nuevas: ' + resumen.nuevas,
+    'Para revisar: ' + resumen.paraRevisar,
+    'Con error de lectura: ' + resumen.errores,
+    'Adjuntos ignorados (logos, firmas u otros tipos): ' + resumen.ignoradas
+  ];
+  if (resumen.pendientes) {
+    lineas.push('Han quedado correos sin terminar (cupo diario o Gemini ocupado). Se reintentan en la próxima pasada.');
+  }
+  if (!resumen.nuevas && !resumen.ignoradas && !resumen.pendientes) {
+    lineas.push('No había correos nuevos con adjuntos en la bandeja. Reenvía una factura a esta cuenta y vuelve a probar.');
+  }
+  return lineas.join('\n');
+}
+
+function pintarFila(hoja, numeroFila, revisar) {
+  hoja.getRange(numeroFila, 1, 1, 15).setBackground(revisar ? COLOR_REVISION : COLOR_NORMAL);
+}
+
+function valorRevisar(valor) {
+  if (valor === true) return true;
+  var s = String(valor || '').trim().toUpperCase();
+  return s === 'TRUE' || s === 'VERDADERO' || s === 'SÍ' || s === 'SI';
+}

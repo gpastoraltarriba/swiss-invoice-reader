@@ -1,0 +1,1014 @@
+'use strict';
+
+// Lógica pura de Facturas en orden.
+// No llama a Gmail, Drive, Sheets ni a Gemini: así se puede probar en el
+// ordenador con Node. En Google estas funciones quedan disponibles para el
+// resto de archivos. El bloque module.exports del final solo lo usa Node.
+
+const SUFIJOS_LEGALES = new Set([
+  'ag', 'gmbh', 'mbh', 'sagl', 'sarl', 'sa', 'sl', 'slu',
+  'ltd', 'llc', 'inc', 'kg', 'og', 'srl', 'spa', 'lda', 'ltda',
+  'bv', 'nv', 'plc', 'sas', 'eu', 'co', 'lp', 'llp'
+]);
+
+const CONECTORES_LEGALES = new Set(['&', 'y', 'e', 'i', 'und', 'et', 'and']);
+
+const PISTAS_DUDA = [
+  'unclear', 'uncertain', 'unsure', 'illegible', 'not sure', 'cannot read', 'can\'t read',
+  'unklar', 'unleserlich', 'unsicher', 'nicht sicher', 'nicht lesbar',
+  'no esta claro', 'no se lee', 'ilegible', 'poco claro', 'no queda claro', 'dudoso', 'hay duda',
+  'incerto', 'illeggibile', 'non chiaro', 'dubbio', 'non si legge',
+  'nao esta claro', 'ilegivel', 'duvida', 'nao se le',
+  'illisible', 'pas clair', 'incertain', 'ne se lit pas'
+];
+
+const MESES_ES = [
+  'enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio',
+  'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'
+];
+
+const MIMES_ADMITIDOS = {
+  'application/pdf': 'pdf',
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/pjpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/heic': 'heic',
+  'image/heif': 'heif',
+  'image/heic-sequence': 'heic',
+  'image/heif-sequence': 'heif'
+};
+
+function configDefecto() {
+  return {
+    umbralConfianza: 0.7,
+    tolerancia: 0.05,
+    tiposPermitidos: [8.1, 2.6, 3.8],
+    nombreCarpeta: 'Facturas recibidas',
+    emailAvisos: '',
+    avisarPorEmail: true,
+    modeloGemini: 'gemini-2.5-flash',
+    maxPorEjecucion: 5,
+    maxPorDia: 60,
+    pausaEntreLlamadasMs: 4000,
+    etiquetaProcesadas: 'facturas-procesadas',
+    etiquetaError: 'facturas-error',
+    consultaGmail: 'in:inbox has:attachment -label:facturas-procesadas',
+    comprobarMes: true,
+    umbralImagenBytes: 25000,
+    maxMb: 7,
+    intentosGemini: 3,
+    pensamiento: 0,
+    idCarpeta: '',
+    idHoja: ''
+  };
+}
+
+function columnasFacturas() {
+  return [
+    'Fecha de recepción',
+    'Remitente',
+    'Proveedor',
+    'Fecha',
+    'Nº factura',
+    'Neto',
+    'Tipo MWST',
+    'MWST',
+    'Total',
+    'Moneda',
+    'Confianza',
+    'Enlace al archivo',
+    'Revisar',
+    'Motivo',
+    'Idioma',
+    'Id interno'
+  ];
+}
+
+function filasConfigInicial() {
+  return [
+    ['Clave', 'Valor', 'Para qué sirve'],
+    ['Umbral de confianza', 0.7, 'Si la confianza de Gemini es menor que este número (de 0 a 1), la fila se marca para revisar. Por defecto 0,7.'],
+    ['Tolerancia de importe', 0.05, 'Diferencia máxima, en francos o euros, entre neto + MWST y el total. Por defecto 5 céntimos.'],
+    ['Tipos MWST permitidos', '8.1, 2.6, 3.8', 'Porcentajes aceptados, separados por comas. Cualquier otro se marca. El 0 % se marca siempre para que lo mires.'],
+    ['Nombre de la carpeta', 'Facturas recibidas', 'Carpeta de Drive donde se guardan los archivos. Si cambias el nombre, borra también «Id de la carpeta» y vuelve a ejecutar setup.'],
+    ['Correo de avisos', '', 'Si lo rellenas, te escribimos cuando una pasada deje facturas para revisar.'],
+    ['Avisar por correo', 'SI', 'SI o NO.'],
+    ['Modelo de Gemini', 'gemini-2.5-flash', 'Modelo que lee las facturas. Cámbialo solo si sabes cuál quieres usar.'],
+    ['Máximo por pasada', 5, 'Cuántas facturas se envían a Gemini como mucho cada 5 minutos. Así no te comes el cupo del plan gratis de golpe.'],
+    ['Máximo por día', 60, 'Tope diario de llamadas a Gemini. Las que no quepan se quedan en Gmail y se intentan al día siguiente. Mira tu cupo real en Google AI Studio y baja este número si hace falta.'],
+    ['Pausa entre facturas (ms)', 4000, 'Milisegundos de espera entre una factura y la siguiente. 4000 son 4 segundos.'],
+    ['Etiqueta procesadas', 'facturas-procesadas', 'Etiqueta de Gmail que se pone al terminar un correo. La búsqueda debe incluir -label: y este mismo nombre.'],
+    ['Etiqueta error', 'facturas-error', 'Etiqueta extra si alguna factura del correo no se pudo leer.'],
+    ['Búsqueda de Gmail', 'in:inbox has:attachment -label:facturas-procesadas', 'Qué correos miramos. Tiene que excluir la etiqueta de procesadas.'],
+    ['Comprobar el mes', 'SI', 'SI: la fecha de la factura tiene que caer en el mismo mes que la recepción. NO: no se comprueba.'],
+    ['Tamaño mínimo de imagen', 25000, 'Una imagen por debajo de estos bytes se ignora (logos y firmas). Los PDF no se ignoran por ser pequeños. 25000 son unos 25 KB.'],
+    ['Tamaño máximo (MB)', 7, 'Por encima de este tamaño el archivo se guarda en Drive pero no se envía a Gemini, y la fila queda para revisar. 7 MB es un tamaño seguro para Apps Script y para las fotos que acepta Gemini.'],
+    ['Intentos si Gemini falla', 3, 'Reintentos si Gemini responde 429 o un error 5xx, con esperas cada vez más largas.'],
+    ['Pensamiento de Gemini', 0, 'Déjalo en 0 para que la lectura sea rápida y barata. Si un modelo futuro lo rechaza, pon 128.'],
+    ['Id de la carpeta', '', 'Lo rellena setup. No lo borres salvo que quieras una carpeta nueva.'],
+    ['Id de la hoja', '', 'Lo rellena setup con el id de esta hoja.']
+  ];
+}
+
+function parseImporte(valor) {
+  if (valor === null || valor === undefined || valor === '') return null;
+  if (typeof valor === 'number') return Number.isFinite(valor) ? valor : null;
+  var s = String(valor).trim();
+  if (!s) return null;
+  s = s.replace(/[\u00A0\u202F\u2007\u2009]/g, ' ');
+  s = s.replace(/€/g, '');
+  s = s.replace(/\b(chf|eur|euros?|sfr|frs|fr)\b\.?/gi, '');
+  s = s.replace(/[’ʼ′‛ʻ´`']/g, '');
+  s = s.replace(/\s+/g, '');
+  if (!s || s === '-' || s === '+') return null;
+  s = normalizarSeparadores(s);
+  if (!s || !/^[+-]?\d+(\.\d+)?$/.test(s)) return null;
+  var n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+
+function normalizarSeparadores(s) {
+  var tieneComa = s.indexOf(',') !== -1;
+  var tienePunto = s.indexOf('.') !== -1;
+  if (tieneComa && tienePunto) {
+    if (s.lastIndexOf(',') > s.lastIndexOf('.')) {
+      return s.replace(/\./g, '').replace(',', '.');
+    }
+    return s.replace(/,/g, '');
+  }
+  if (tieneComa) return resolverUnSeparador(s, ',');
+  if (tienePunto) return resolverUnSeparador(s, '.');
+  return s;
+}
+
+function resolverUnSeparador(s, sep) {
+  var partes = s.split(sep);
+  if (partes.length > 2) {
+    var grupos = partes.slice(1);
+    var miles = grupos.every(function (g) { return g.length === 3; });
+    if (miles) return partes.join('');
+    var anteriores = grupos.slice(0, -1);
+    var ultimo = grupos[grupos.length - 1];
+    if (anteriores.every(function (g) { return g.length === 3; }) && ultimo.length > 0 && ultimo.length <= 2) {
+      return partes.slice(0, -1).join('') + '.' + ultimo;
+    }
+    return '';
+  }
+  var decimales = partes[1];
+  if (decimales.length === 3) return partes.join('');
+  return partes[0] + '.' + decimales;
+}
+
+function parsePorcentaje(valor) {
+  if (valor === null || valor === undefined || valor === '') return null;
+  if (typeof valor === 'number') {
+    if (!Number.isFinite(valor)) return null;
+    if (valor > 0 && valor < 1) return redondear(valor * 100, 2);
+    return redondear(valor, 2);
+  }
+  var s = String(valor).trim().replace(/%/g, '').replace(/[\s\u00A0]/g, '');
+  s = s.replace(/[’ʼ′']/g, '').replace(',', '.');
+  if (!/^[+-]?\d+(\.\d+)?$/.test(s)) return null;
+  var n = Number(s);
+  if (!Number.isFinite(n)) return null;
+  if (n > 0 && n < 1) n = n * 100;
+  return redondear(n, 2);
+}
+
+function redondear(n, decimales) {
+  return Number(Number(n).toFixed(decimales));
+}
+
+function esNumero(n) {
+  return typeof n === 'number' && Number.isFinite(n);
+}
+
+function formatoImporte(n) {
+  var negativo = n < 0;
+  var fijo = Math.abs(redondear(n, 2)).toFixed(2);
+  var partes = fijo.split('.');
+  var entero = partes[0].replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+  return (negativo ? '-' : '') + entero + ',' + partes[1];
+}
+
+function formatoPorcentaje(n) {
+  var s = String(redondear(n, 2));
+  if (s.indexOf('.') !== -1) {
+    s = s.replace(/0+$/, '').replace(/\.$/, '');
+  }
+  return s.replace('.', ',') + ' %';
+}
+
+function normalizarFechaIso(valor) {
+  if (valor === null || valor === undefined || valor === '') return null;
+  if (valor instanceof Date) {
+    if (isNaN(valor.getTime())) return null;
+    return fechaValida(valor.getFullYear(), valor.getMonth() + 1, valor.getDate());
+  }
+  var s = String(valor).trim();
+  var iso = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(s);
+  if (iso) return fechaValida(+iso[1], +iso[2], +iso[3]);
+  var europea = /^(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})$/.exec(s);
+  if (!europea) return null;
+  var dia = +europea[1];
+  var mes = +europea[2];
+  var anio = +europea[3];
+  if (anio < 100) anio += anio >= 70 ? 1900 : 2000;
+  if (dia > 12 && mes <= 12) return fechaValida(anio, mes, dia);
+  if (mes > 12 && dia <= 12) return fechaValida(anio, dia, mes);
+  return fechaValida(anio, mes, dia);
+}
+
+function fechaValida(anio, mes, dia) {
+  if (anio < 1990 || anio > 2100 || mes < 1 || mes > 12 || dia < 1 || dia > 31) return null;
+  var fecha = new Date(anio, mes - 1, dia, 12, 0, 0);
+  if (fecha.getFullYear() !== anio || fecha.getMonth() !== mes - 1 || fecha.getDate() !== dia) return null;
+  return anio + '-' + dosDigitos(mes) + '-' + dosDigitos(dia);
+}
+
+function dosDigitos(n) {
+  return (n < 10 ? '0' : '') + n;
+}
+
+function formatearMesAnio(valor) {
+  var iso = normalizarFechaIso(valor);
+  if (!iso) return String(valor || '');
+  var partes = iso.split('-');
+  return MESES_ES[Number(partes[1]) - 1] + ' de ' + partes[0];
+}
+
+function fechaEnMismoMes(fechaFactura, fechaRecepcion) {
+  var a = normalizarFechaIso(fechaFactura);
+  var b = normalizarFechaIso(fechaRecepcion);
+  if (!a || !b) return null;
+  return a.slice(0, 7) === b.slice(0, 7);
+}
+
+function quitarAcentos(texto) {
+  return String(texto).normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/ß/g, 'ss');
+}
+
+function normalizarProveedor(nombre) {
+  if (nombre === null || nombre === undefined) return '';
+  var s = quitarAcentos(String(nombre)).toLowerCase();
+  s = s.replace(/&/g, ' & ');
+  s = s.replace(/\./g, '');
+  s = s.replace(/[^a-z0-9&]+/g, ' ');
+  s = s.replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  var partes = s.split(' ');
+  var guard = 0;
+  while (partes.length > 1 && guard < 12) {
+    guard++;
+    var ultimo = partes[partes.length - 1];
+    if (SUFIJOS_LEGALES.has(ultimo) || CONECTORES_LEGALES.has(ultimo)) {
+      partes.pop();
+      continue;
+    }
+    break;
+  }
+  return partes.join(' ');
+}
+
+function normalizarNumeroFactura(numero) {
+  if (numero === null || numero === undefined) return '';
+  return quitarAcentos(String(numero)).toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function normalizarMoneda(valor) {
+  if (valor === null || valor === undefined || valor === '') return null;
+  var s = quitarAcentos(String(valor)).toUpperCase().replace(/\./g, '').trim();
+  if (!s) return null;
+  if (s === '€' || s === 'EURO' || s === 'EUROS' || s === 'EUR') return 'EUR';
+  if (s === 'CHF' || s === 'FR' || s === 'FRS' || s === 'SFR' || s === 'FS') return 'CHF';
+  var letras = s.replace(/[^A-Z]/g, '');
+  if (letras === 'EUR' || letras === 'EURO' || letras === 'EUROS') return 'EUR';
+  if (letras === 'CHF' || letras === 'SFR' || letras === 'FR' || letras === 'FRS') return 'CHF';
+  if (/^[A-Z]{3}$/.test(letras)) return letras;
+  return null;
+}
+
+function esMonedaAdmitida(moneda) {
+  var normal = normalizarMoneda(moneda);
+  return normal === 'CHF' || normal === 'EUR';
+}
+
+function notaIndicaDuda(nota) {
+  if (nota === null || nota === undefined) return false;
+  var s = quitarAcentos(String(nota)).toLowerCase();
+  s = s.replace(/\s+/g, ' ').trim();
+  if (!s) return false;
+  for (var i = 0; i < PISTAS_DUDA.length; i++) {
+    if (s.indexOf(PISTAS_DUDA[i]) !== -1) return true;
+  }
+  return false;
+}
+
+function importesCuadran(neto, mwst, total, tolerancia) {
+  if (!esNumero(neto) || !esNumero(mwst) || !esNumero(total)) return null;
+  var suma = redondear(neto + mwst, 2);
+  var tot = redondear(total, 2);
+  var diff = redondear(Math.abs(suma - tot), 2);
+  var tol = redondear(tolerancia == null ? 0.05 : tolerancia, 2);
+  return diff <= tol;
+}
+
+function tipoPermitido(tipo, permitidos) {
+  if (!esNumero(tipo)) return false;
+  var t = redondear(tipo, 2);
+  var lista = permitidos || [];
+  for (var i = 0; i < lista.length; i++) {
+    if (Math.abs(t - redondear(lista[i], 2)) < 0.011) return true;
+  }
+  return false;
+}
+
+function numeroDeFactura(valor) {
+  if (esNumero(valor)) return valor;
+  return parseImporte(valor);
+}
+
+function buscarDuplicado(factura, filas, tolerancia) {
+  var prov = normalizarProveedor(factura.proveedor);
+  var num = normalizarNumeroFactura(factura.numero);
+  var total = numeroDeFactura(factura.total);
+  if (!prov || !num || total === null) return null;
+  var tol = tolerancia == null ? 0.05 : tolerancia;
+  var lista = filas || [];
+  for (var i = 0; i < lista.length; i++) {
+    var fila = lista[i];
+    if (!fila) continue;
+    if (normalizarProveedor(fila.proveedor) !== prov) continue;
+    if (normalizarNumeroFactura(fila.numero) !== num) continue;
+    var totalFila = numeroDeFactura(fila.total);
+    if (totalFila === null) continue;
+    if (Math.abs(redondear(totalFila, 2) - redondear(total, 2)) <= tol) return fila;
+  }
+  return null;
+}
+
+function textoPresente(valor) {
+  return valor !== null && valor !== undefined && String(valor).trim() !== '';
+}
+
+function recortar(texto, max) {
+  var s = String(texto || '');
+  if (s.length <= max) return s;
+  return s.slice(0, max - 1) + '…';
+}
+
+function evaluarRevision(factura, opciones, filasExistentes) {
+  var base = configDefecto();
+  var opt = opciones || {};
+  var umbral = opt.umbralConfianza == null ? base.umbralConfianza : opt.umbralConfianza;
+  var tolerancia = opt.tolerancia == null ? base.tolerancia : opt.tolerancia;
+  var tiposPermitidos = opt.tiposPermitidos || base.tiposPermitidos;
+  var comprobarMes = opt.comprobarMes == null ? base.comprobarMes : opt.comprobarMes;
+  var f = factura || {};
+  var motivos = [];
+  var neto = numeroDeFactura(f.neto);
+  var mwst = numeroDeFactura(f.mwst);
+  var total = numeroDeFactura(f.total);
+  var fecha = normalizarFechaIso(f.fecha);
+  var moneda = normalizarMoneda(f.moneda);
+  var confianza = esNumero(f.confianza) ? f.confianza : parseImporte(f.confianza);
+  if (esNumero(confianza) && confianza > 1 && confianza <= 100) confianza = redondear(confianza / 100, 4);
+  if (!esNumero(confianza) || confianza < 0 || confianza > 1) confianza = null;
+
+  if (f.error) {
+    motivos.push('No se pudo leer la factura: ' + f.error);
+  }
+  if (!textoPresente(f.proveedor)) {
+    motivos.push('Falta el nombre del proveedor.');
+  }
+  if (!fecha) {
+    motivos.push('Falta la fecha de la factura.');
+  }
+
+  if (!f.error) {
+    var cuadre = importesCuadran(neto, mwst, total, tolerancia);
+    if (cuadre === null) {
+      motivos.push('Faltan el neto, el MWST o el total, así que no puedo comprobar que cuadren.');
+    } else if (!cuadre) {
+      var diff = redondear(Math.abs(redondear(neto + mwst, 2) - redondear(total, 2)), 2);
+      motivos.push(
+        'El neto (' + formatoImporte(neto) + ') más el MWST (' + formatoImporte(mwst) +
+        ') no cuadra con el total (' + formatoImporte(total) + '). Diferencia: ' + formatoImporte(diff) + '.'
+      );
+    }
+
+    var tipos = [];
+    var crudos = Array.isArray(f.tiposMwst) ? f.tiposMwst : [];
+    var vistos = {};
+    for (var i = 0; i < crudos.length; i++) {
+      var tipo = parsePorcentaje(crudos[i]);
+      if (tipo === null) continue;
+      var clave = redondear(tipo, 2).toFixed(2);
+      if (vistos[clave]) continue;
+      vistos[clave] = true;
+      tipos.push(tipo);
+    }
+    if (!tipos.length) {
+      motivos.push('No se detectó ningún tipo de MWST.');
+    } else {
+      for (var t = 0; t < tipos.length; t++) {
+        if (Math.abs(tipos[t]) < 0.001) {
+          motivos.push('El tipo de MWST es 0 %. Revísalo: puede ser una exención real o un fallo de lectura.');
+        } else if (!tipoPermitido(tipos[t], tiposPermitidos)) {
+          motivos.push(
+            'El tipo de MWST ' + formatoPorcentaje(tipos[t]) + ' no está entre los permitidos (' +
+            tiposPermitidos.map(formatoPorcentaje).join(', ') + ').'
+          );
+        }
+      }
+    }
+
+    if (confianza === null) {
+      motivos.push('Gemini no indicó la confianza.');
+    } else if (confianza < umbral) {
+      motivos.push(
+        'La confianza de Gemini (' + confianza.toFixed(2) + ') está por debajo del umbral (' +
+        Number(umbral).toFixed(2) + ').'
+      );
+    }
+    if (notaIndicaDuda(f.nota)) {
+      motivos.push('Gemini dejó una nota de duda: «' + recortar(f.nota, 180) + '».');
+    }
+  }
+
+  if (moneda && !esMonedaAdmitida(moneda)) {
+    motivos.push('La moneda «' + moneda + '» no es CHF ni EUR.');
+  } else if (!moneda && !f.error) {
+    motivos.push('No se detectó la moneda (tiene que ser CHF o EUR).');
+  }
+
+  if (!f.error && comprobarMes && fecha) {
+    var mismo = fechaEnMismoMes(fecha, f.fechaRecepcion);
+    if (mismo === false) {
+      motivos.push(
+        'La fecha de la factura (' + formatearMesAnio(fecha) + ') no cae en el mismo mes que la recepción (' +
+        formatearMesAnio(f.fechaRecepcion) + ').'
+      );
+    }
+  }
+
+  var duplicado = buscarDuplicado({
+    proveedor: f.proveedor,
+    numero: f.numero,
+    total: total
+  }, filasExistentes || [], tolerancia);
+  if (duplicado) {
+    motivos.push(
+      'Posible duplicado: ya hay una factura de «' + (duplicado.proveedor || f.proveedor) +
+      '» con el número «' + (duplicado.numero || f.numero) + '» y el mismo total.'
+    );
+  }
+
+  return { revisar: motivos.length > 0, motivos: motivos };
+}
+
+function unirMotivos(motivos) {
+  return (motivos || []).join('\n');
+}
+
+function sanitizarNombre(texto) {
+  if (texto === null || texto === undefined) return '';
+  var s = quitarAcentos(String(texto)).trim();
+  s = s.replace(/[\\/:*?"<>|]+/g, ' ');
+  s = s.replace(/\s+/g, '_');
+  s = s.replace(/[^A-Za-z0-9._-]/g, '');
+  s = s.replace(/_+/g, '_').replace(/^[._]+|[._]+$/g, '');
+  return s.slice(0, 80);
+}
+
+function nombreArchivo(datos) {
+  var d = datos || {};
+  var fecha = normalizarFechaIso(d.fecha) || 'sin-fecha';
+  var proveedor = sanitizarNombre(d.proveedor) || 'sin-proveedor';
+  var numero = sanitizarNombre(d.numero) || 'sin-numero';
+  var ext = String(d.extension || 'bin').replace(/^\./, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (!ext) ext = 'bin';
+  var base = fecha + '_' + proveedor + '_' + numero;
+  if (base.length > 140) base = base.slice(0, 140).replace(/_+$/, '');
+  return base + '.' + ext;
+}
+
+function subcarpetaAnioMes(fechaFactura, fechaRecepcion) {
+  var iso = normalizarFechaIso(fechaFactura) || normalizarFechaIso(fechaRecepcion);
+  if (!iso) return 'sin-fecha';
+  return iso.slice(0, 7);
+}
+
+function extensionDeNombre(nombre) {
+  var m = /\.([a-z0-9]+)$/i.exec(nombre || '');
+  return m ? m[1].toLowerCase() : '';
+}
+
+function mimeDesdeExtension(ext) {
+  var mapa = {
+    pdf: 'application/pdf',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    png: 'image/png',
+    webp: 'image/webp',
+    heic: 'image/heic',
+    heif: 'image/heif'
+  };
+  return mapa[ext] || '';
+}
+
+function decidirSiIgnorarAdjunto(adjunto, opciones) {
+  var opt = opciones || {};
+  var defecto = configDefecto();
+  var umbral = opt.umbralImagenBytes == null ? defecto.umbralImagenBytes : opt.umbralImagenBytes;
+  var maxBytes = opt.maxBytes;
+  if (maxBytes == null) {
+    var mb = opt.maxMb == null ? defecto.maxMb : opt.maxMb;
+    maxBytes = mb * 1024 * 1024;
+  }
+  var nombre = adjunto && (adjunto.fileName || adjunto.nombre) || '';
+  var ext = extensionDeNombre(nombre);
+  var mime = String((adjunto && (adjunto.mimeType || adjunto.mime)) || '').toLowerCase().split(';')[0].trim();
+  if (!MIMES_ADMITIDOS[mime]) {
+    var porExtension = mimeDesdeExtension(ext);
+    if (porExtension) mime = porExtension;
+  }
+  var extension = MIMES_ADMITIDOS[mime] || ext || 'bin';
+  if (!MIMES_ADMITIDOS[mime]) {
+    return { ignorar: true, demasiadoGrande: false, motivo: 'tipo', mime: mime, extension: extension };
+  }
+  var size = Number(adjunto && (adjunto.size != null ? adjunto.size : adjunto.tamano));
+  if (!isFinite(size) || size < 0) size = 0;
+  if (mime.indexOf('image/') === 0 && size > 0 && size < umbral) {
+    return { ignorar: true, demasiadoGrande: false, motivo: 'pequena', mime: mime, extension: extension };
+  }
+  if (size > maxBytes) {
+    return { ignorar: false, demasiadoGrande: true, motivo: 'grande', mime: mime, extension: extension };
+  }
+  return { ignorar: false, demasiadoGrande: false, motivo: '', mime: mime, extension: extension };
+}
+
+function numeroO(valor, defecto) {
+  if (valor === null || valor === undefined || valor === '') return defecto;
+  if (typeof valor === 'number') return Number.isFinite(valor) ? valor : defecto;
+  var n = parseImporte(valor);
+  return n === null ? defecto : n;
+}
+
+function numeroEnRangoO(valor, defecto, min, max) {
+  var n = numeroO(valor, null);
+  if (n === null || n < min || n > max) return defecto;
+  return n;
+}
+
+function esSi(valor, defecto) {
+  if (valor === null || valor === undefined || String(valor).trim() === '') return defecto;
+  if (valor === true) return true;
+  if (valor === false) return false;
+  var s = quitarAcentos(String(valor)).trim().toLowerCase();
+  if (s === 'si' || s === 'yes' || s === 'true' || s === '1' || s === 'verdadero') return true;
+  if (s === 'no' || s === 'false' || s === '0' || s === 'falso') return false;
+  return defecto;
+}
+
+function parsearListaNumeros(valor, defecto) {
+  if (valor === null || valor === undefined || String(valor).trim() === '') return defecto.slice();
+  // La coma puede ser separador de la lista (8.1, 2.6) o decimal (8,1).
+  // Si va entre cifras y detrás solo hay uno o dos decimales, es decimal.
+  var texto = String(valor).trim().replace(/(\d),(\d{1,2})(?!\d)/g, '$1.$2');
+  var trozos = texto.split(/[,;|/]+/);
+  var lista = [];
+  for (var i = 0; i < trozos.length; i++) {
+    var n = parsePorcentaje(trozos[i]);
+    if (n !== null) lista.push(n);
+  }
+  return lista.length ? lista : defecto.slice();
+}
+
+function parsearConfigPlana(filas) {
+  var mapa = {};
+  var lista = filas || [];
+  for (var i = 0; i < lista.length; i++) {
+    var fila = lista[i];
+    if (!fila) continue;
+    var clave = fila.clave != null ? fila.clave : fila[0];
+    var valor = fila.valor != null ? fila.valor : fila[1];
+    if (!clave || String(clave).trim().toUpperCase() === 'CLAVE') continue;
+    mapa[String(clave).trim().toUpperCase()] = valor;
+  }
+  var defecto = configDefecto();
+  function alguna(nombres) {
+    for (var n = 0; n < nombres.length; n++) {
+      if (Object.prototype.hasOwnProperty.call(mapa, nombres[n])) return mapa[nombres[n]];
+    }
+    return undefined;
+  }
+  function textoClave(nombres, porDefecto) {
+    var valor = alguna(nombres);
+    return textoPresente(valor) ? String(valor).trim() : porDefecto;
+  }
+  return {
+    umbralConfianza: numeroEnRangoO(alguna(['UMBRAL DE CONFIANZA']), defecto.umbralConfianza, 0, 1),
+    tolerancia: numeroEnRangoO(alguna(['TOLERANCIA DE IMPORTE']), defecto.tolerancia, 0, 1000),
+    tiposPermitidos: parsearListaNumeros(alguna(['TIPOS MWST PERMITIDOS']), defecto.tiposPermitidos),
+    nombreCarpeta: textoClave(['NOMBRE DE LA CARPETA'], defecto.nombreCarpeta),
+    emailAvisos: alguna(['CORREO DE AVISOS']) == null ? '' : String(alguna(['CORREO DE AVISOS'])).trim(),
+    avisarPorEmail: esSi(alguna(['AVISAR POR CORREO']), defecto.avisarPorEmail),
+    modeloGemini: textoClave(['MODELO DE GEMINI'], defecto.modeloGemini),
+    maxPorEjecucion: Math.round(numeroEnRangoO(alguna(['MÁXIMO POR PASADA', 'MAXIMO POR PASADA']), defecto.maxPorEjecucion, 1, 50)),
+    maxPorDia: Math.round(numeroEnRangoO(alguna(['MÁXIMO POR DÍA', 'MAXIMO POR DIA']), defecto.maxPorDia, 1, 5000)),
+    pausaEntreLlamadasMs: Math.round(numeroEnRangoO(alguna(['PAUSA ENTRE FACTURAS (MS)']), defecto.pausaEntreLlamadasMs, 0, 60000)),
+    etiquetaProcesadas: textoClave(['ETIQUETA PROCESADAS'], defecto.etiquetaProcesadas),
+    etiquetaError: textoClave(['ETIQUETA ERROR'], defecto.etiquetaError),
+    consultaGmail: textoClave(['BÚSQUEDA DE GMAIL', 'BUSQUEDA DE GMAIL'], defecto.consultaGmail),
+    comprobarMes: esSi(alguna(['COMPROBAR EL MES']), defecto.comprobarMes),
+    umbralImagenBytes: Math.round(numeroEnRangoO(alguna(['TAMAÑO MÍNIMO DE IMAGEN', 'TAMANO MINIMO DE IMAGEN']), defecto.umbralImagenBytes, 0, 5000000)),
+    maxMb: numeroEnRangoO(alguna(['TAMAÑO MÁXIMO (MB)', 'TAMANO MAXIMO (MB)']), defecto.maxMb, 1, 40),
+    intentosGemini: Math.round(numeroEnRangoO(alguna(['INTENTOS SI GEMINI FALLA']), defecto.intentosGemini, 1, 6)),
+    pensamiento: Math.round(numeroEnRangoO(alguna(['PENSAMIENTO DE GEMINI']), defecto.pensamiento, 0, 8192)),
+    idCarpeta: alguna(['ID DE LA CARPETA']) == null ? '' : String(alguna(['ID DE LA CARPETA'])).trim(),
+    idHoja: alguna(['ID DE LA HOJA']) == null ? '' : String(alguna(['ID DE LA HOJA'])).trim()
+  };
+}
+
+function consultaIncluyeEtiqueta(consulta, etiqueta) {
+  if (!consulta || !etiqueta) return false;
+  return String(consulta).toLowerCase().indexOf('-label:' + String(etiqueta).toLowerCase()) !== -1;
+}
+
+function cupoTrasConsumo(estado, cantidad, maxPorDia, hoy) {
+  var usados = estado && estado.fecha === hoy ? Number(estado.usados) || 0 : 0;
+  var tope = maxPorDia == null ? configDefecto().maxPorDia : maxPorDia;
+  var restantes = Math.max(0, tope - usados);
+  var consumir = Math.max(0, Math.min(restantes, cantidad));
+  return { fecha: hoy, usados: usados + consumir, consumir: consumir };
+}
+
+function decidirReintento(codigo) {
+  return codigo === 429 || (codigo >= 500 && codigo <= 599);
+}
+
+function esperaReintentoMs(intento, base) {
+  var b = base || 2000;
+  var n = intento < 1 ? 1 : intento;
+  return Math.min(30000, b * Math.pow(2, n - 1));
+}
+
+function ocultarSecreto(texto, secreto) {
+  var s = texto == null ? '' : String(texto);
+  if (!secreto) return s;
+  return s.split(String(secreto)).join('***');
+}
+
+function promptExtraccion() {
+  return [
+    'Lee la factura adjunta y extrae sus datos. Puede estar en alemán, italiano, español, portugués, francés o inglés.',
+    'Las facturas son suizas. El impuesto puede llamarse MWST, MwSt, IVA, TVA o VAT.',
+    'Reglas:',
+    '- fecha en formato YYYY-MM-DD.',
+    '- Los importes son números JSON, sin símbolo de moneda y sin separadores de miles. Tanto 1\'234.50 como 1.234,50 valen 1234.50.',
+    '- tipo_mwst es el porcentaje: escribe 8.1 y no 0.081. Si hay varios tipos, rellena lineas_mwst con una línea por tipo e incluye también los totales (importe_neto, importe_mwst y total).',
+    '- moneda: CHF o EUR.',
+    '- idioma: código corto del idioma del documento (de, it, es, pt, fr o en).',
+    '- confianza: un número de 0 a 1. Bájala si un dato no se lee o no cuadra.',
+    '- nota: déjala vacía si todo está claro. Si algo es ilegible, ambiguo o no cuadra, explícalo en una frase corta.',
+    '- No inventes datos. Si un campo no aparece, usa null.',
+    'Aunque el documento diga que es ficticio, de prueba o que no se debe pagar, extráelo igual.'
+  ].join('\n');
+}
+
+function construirEsquemaRespuesta() {
+  return {
+    type: 'OBJECT',
+    properties: {
+      proveedor: { type: 'STRING', nullable: true, description: 'Nombre de quien emite la factura.' },
+      fecha: { type: 'STRING', nullable: true, description: 'Fecha de la factura en formato YYYY-MM-DD.' },
+      numero_factura: { type: 'STRING', nullable: true, description: 'Número de factura, tal como aparece.' },
+      lineas_mwst: {
+        type: 'ARRAY',
+        description: 'Una entrada por cada tipo de MWST/IVA/TVA.',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            tipo_mwst: { type: 'NUMBER', nullable: true, description: 'Porcentaje, por ejemplo 8.1.' },
+            importe_neto: { type: 'NUMBER', nullable: true },
+            importe_mwst: { type: 'NUMBER', nullable: true }
+          },
+          required: ['tipo_mwst', 'importe_neto', 'importe_mwst']
+        }
+      },
+      importe_neto: { type: 'NUMBER', nullable: true, description: 'Base imponible total.' },
+      importe_mwst: { type: 'NUMBER', nullable: true, description: 'Impuesto total.' },
+      total: { type: 'NUMBER', nullable: true, description: 'Total a pagar, impuestos incluidos.' },
+      moneda: { type: 'STRING', nullable: true, description: 'CHF o EUR.' },
+      idioma: { type: 'STRING', nullable: true, description: 'de, it, es, pt, fr o en.' },
+      confianza: { type: 'NUMBER', nullable: true, description: 'De 0 a 1.' },
+      nota: { type: 'STRING', nullable: true, description: 'Vacía si todo está claro; si no, una frase corta.' }
+    },
+    required: [
+      'proveedor', 'fecha', 'numero_factura', 'lineas_mwst',
+      'importe_neto', 'importe_mwst', 'total', 'moneda',
+      'idioma', 'confianza', 'nota'
+    ],
+    propertyOrdering: [
+      'proveedor', 'fecha', 'numero_factura', 'lineas_mwst',
+      'importe_neto', 'importe_mwst', 'total', 'moneda',
+      'idioma', 'confianza', 'nota'
+    ]
+  };
+}
+
+function construirCuerpoGemini(base64, mimeType, opciones) {
+  var opt = opciones || {};
+  var generationConfig = {
+    temperature: 0,
+    responseMimeType: 'application/json',
+    responseSchema: construirEsquemaRespuesta()
+  };
+  if (opt.pensamiento != null) {
+    generationConfig.thinkingConfig = { thinkingBudget: opt.pensamiento };
+  }
+  return {
+    contents: [{
+      role: 'user',
+      parts: [
+        { text: opt.prompt || promptExtraccion() },
+        { inlineData: { mimeType: mimeType, data: base64 } }
+      ]
+    }],
+    generationConfig: generationConfig
+  };
+}
+
+function extraerJson(texto) {
+  var t = String(texto || '').trim();
+  if (!t) return null;
+  var fence = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(t);
+  if (fence) t = fence[1].trim();
+  try {
+    return JSON.parse(t);
+  } catch (e) {
+    var i = t.indexOf('{');
+    var j = t.lastIndexOf('}');
+    if (i >= 0 && j > i) {
+      try {
+        return JSON.parse(t.slice(i, j + 1));
+      } catch (e2) {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+function limpiarTexto(valor) {
+  if (valor === null || valor === undefined) return '';
+  return String(valor).trim();
+}
+
+function extraccionVacia(mensaje) {
+  return {
+    proveedor: null,
+    fecha: null,
+    numero: null,
+    neto: null,
+    mwst: null,
+    total: null,
+    moneda: null,
+    idioma: null,
+    confianza: null,
+    nota: null,
+    tiposMwst: [],
+    lineas: [],
+    error: mensaje || null
+  };
+}
+
+function normalizarExtraccion(json) {
+  if (!json || typeof json !== 'object' || Array.isArray(json)) {
+    return extraccionVacia('El JSON de la factura no tiene la forma esperada.');
+  }
+  var lineasRaw = Array.isArray(json.lineas_mwst) ? json.lineas_mwst : [];
+  var lineas = [];
+  for (var i = 0; i < lineasRaw.length; i++) {
+    var linea = lineasRaw[i] || {};
+    var item = {
+      tipo: parsePorcentaje(linea.tipo_mwst != null ? linea.tipo_mwst : linea.tipo),
+      neto: parseImporte(linea.importe_neto != null ? linea.importe_neto : linea.neto),
+      mwst: parseImporte(linea.importe_mwst != null ? linea.importe_mwst : linea.mwst)
+    };
+    if (item.tipo !== null || item.neto !== null || item.mwst !== null) lineas.push(item);
+  }
+  var neto = parseImporte(json.importe_neto);
+  var mwst = parseImporte(json.importe_mwst);
+  var total = parseImporte(json.total);
+  if (neto === null && lineas.length && lineas.every(function (l) { return l.neto !== null; })) {
+    neto = redondear(lineas.reduce(function (a, l) { return a + l.neto; }, 0), 2);
+  }
+  if (mwst === null && lineas.length && lineas.every(function (l) { return l.mwst !== null; })) {
+    mwst = redondear(lineas.reduce(function (a, l) { return a + l.mwst; }, 0), 2);
+  }
+  if (total === null && neto !== null && mwst !== null) {
+    total = redondear(neto + mwst, 2);
+  }
+  var tipos = [];
+  for (var j = 0; j < lineas.length; j++) {
+    if (lineas[j].tipo !== null) tipos.push(lineas[j].tipo);
+  }
+  if (!tipos.length && json.tipo_mwst != null && json.tipo_mwst !== '') {
+    var trozos = String(json.tipo_mwst).split(/[;,/|]+/);
+    for (var k = 0; k < trozos.length; k++) {
+      var p = parsePorcentaje(trozos[k]);
+      if (p !== null) tipos.push(p);
+    }
+  }
+  var confianza = json.confianza;
+  if (typeof confianza === 'string') confianza = parseImporte(confianza);
+  if (!esNumero(confianza)) confianza = null;
+  else {
+    if (confianza > 1 && confianza <= 100) confianza = redondear(confianza / 100, 4);
+    if (confianza < 0 || confianza > 1) confianza = null;
+    else confianza = redondear(confianza, 4);
+  }
+  var proveedor = limpiarTexto(json.proveedor);
+  var numero = limpiarTexto(json.numero_factura != null ? json.numero_factura : json.numero);
+  var nota = limpiarTexto(json.nota);
+  var idioma = limpiarTexto(json.idioma);
+  return {
+    proveedor: proveedor || null,
+    fecha: normalizarFechaIso(json.fecha),
+    numero: numero || null,
+    neto: neto,
+    mwst: mwst,
+    total: total,
+    moneda: normalizarMoneda(json.moneda),
+    idioma: idioma || null,
+    confianza: confianza,
+    nota: nota || null,
+    tiposMwst: tipos,
+    lineas: lineas,
+    error: null
+  };
+}
+
+function interpretarRespuestaGemini(cuerpo) {
+  var data = cuerpo;
+  if (typeof cuerpo === 'string') {
+    try {
+      data = JSON.parse(cuerpo);
+    } catch (e) {
+      return extraccionVacia('La respuesta de Gemini no es JSON válido.');
+    }
+  }
+  if (!data || typeof data !== 'object') {
+    return extraccionVacia('La respuesta de Gemini está vacía.');
+  }
+  if (data.error) {
+    var msg = data.error.message || JSON.stringify(data.error);
+    return extraccionVacia('Gemini rechazó la petición: ' + recortar(msg, 300));
+  }
+  var candidato = data.candidates && data.candidates[0];
+  if (!candidato) {
+    var bloqueo = data.promptFeedback && data.promptFeedback.blockReason;
+    return extraccionVacia(bloqueo
+      ? 'Gemini bloqueó el archivo (' + bloqueo + ').'
+      : 'Gemini no devolvió ningún resultado.');
+  }
+  var partes = (candidato.content && candidato.content.parts) || [];
+  var texto = partes.map(function (p) { return p.text || ''; }).join('\n').trim();
+  if (!texto) return extraccionVacia('Gemini devolvió una respuesta vacía.');
+  var json = extraerJson(texto);
+  if (!json) return extraccionVacia('No pude entender el JSON de Gemini.');
+  return normalizarExtraccion(json);
+}
+
+function textoTipoMwst(tipos, lineas) {
+  if (lineas && lineas.length) {
+    return lineas.map(function (l) {
+      var tipo = l.tipo === null || l.tipo === undefined ? '?' : formatoPorcentaje(l.tipo);
+      if (l.neto === null && l.mwst === null) return tipo;
+      return tipo + ' (neto ' + (l.neto === null ? '?' : formatoImporte(l.neto)) +
+        ', MWST ' + (l.mwst === null ? '?' : formatoImporte(l.mwst)) + ')';
+    }).join('; ');
+  }
+  if (!tipos || !tipos.length) return '';
+  return tipos.map(formatoPorcentaje).join('; ');
+}
+
+function prepararFila(extraccion, meta, opciones, filasExistentes) {
+  var datos = extraccion || extraccionVacia('No hay datos.');
+  var info = meta || {};
+  var evaluacion = evaluarRevision({
+    proveedor: datos.proveedor,
+    fecha: datos.fecha,
+    numero: datos.numero,
+    neto: datos.neto,
+    mwst: datos.mwst,
+    total: datos.total,
+    moneda: datos.moneda,
+    confianza: datos.confianza,
+    nota: datos.nota,
+    tiposMwst: datos.tiposMwst,
+    error: datos.error,
+    fechaRecepcion: info.fechaRecepcion
+  }, opciones, filasExistentes);
+  var fechaNombre = datos.fecha || normalizarFechaIso(info.fechaRecepcion);
+  return {
+    proveedor: datos.proveedor,
+    fecha: datos.fecha,
+    numero: datos.numero,
+    neto: datos.neto,
+    mwst: datos.mwst,
+    total: datos.total,
+    moneda: datos.moneda,
+    confianza: datos.confianza,
+    nota: datos.nota,
+    idioma: datos.idioma || null,
+    tiposMwst: datos.tiposMwst || [],
+    lineas: datos.lineas || [],
+    textoTipoMwst: textoTipoMwst(datos.tiposMwst, datos.lineas),
+    revisar: evaluacion.revisar,
+    motivos: evaluacion.motivos,
+    nombreArchivo: nombreArchivo({
+      fecha: fechaNombre,
+      proveedor: datos.proveedor,
+      numero: datos.numero,
+      extension: info.extension
+    }),
+    subcarpeta: subcarpetaAnioMes(datos.fecha, info.fechaRecepcion),
+    error: datos.error
+  };
+}
+
+function textoAviso(avisos) {
+  var lista = avisos || [];
+  var lineas = [
+    'Hola,',
+    '',
+    lista.length === 1
+      ? 'Hay 1 factura marcada para revisar:'
+      : 'Hay ' + lista.length + ' facturas marcadas para revisar:',
+    ''
+  ];
+  for (var i = 0; i < lista.length; i++) {
+    var a = lista[i];
+    lineas.push((i + 1) + '. ' + (a.proveedor || 'Sin proveedor') + ' — nº ' + (a.numero || 'sin número'));
+    lineas.push('   Total: ' + (a.total === null || a.total === undefined ? 'desconocido' : formatoImporte(a.total)) + ' ' + (a.moneda || ''));
+    lineas.push('   Motivo: ' + unirMotivos(a.motivos).replace(/\n/g, ' '));
+    if (a.url) lineas.push('   Archivo: ' + a.url);
+    lineas.push('');
+  }
+  lineas.push('Abre la hoja: las filas para revisar están en rojo. Cuando la hayas comprobado, quita la marca de la casilla Revisar.');
+  return lineas.join('\n');
+}
+
+function asuntoAviso(cantidad) {
+  return 'Facturas para revisar (' + cantidad + ')';
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    configDefecto: configDefecto,
+    columnasFacturas: columnasFacturas,
+    filasConfigInicial: filasConfigInicial,
+    parseImporte: parseImporte,
+    parsePorcentaje: parsePorcentaje,
+    normalizarFechaIso: normalizarFechaIso,
+    formatearMesAnio: formatearMesAnio,
+    fechaEnMismoMes: fechaEnMismoMes,
+    normalizarProveedor: normalizarProveedor,
+    normalizarNumeroFactura: normalizarNumeroFactura,
+    normalizarMoneda: normalizarMoneda,
+    esMonedaAdmitida: esMonedaAdmitida,
+    notaIndicaDuda: notaIndicaDuda,
+    importesCuadran: importesCuadran,
+    tipoPermitido: tipoPermitido,
+    buscarDuplicado: buscarDuplicado,
+    evaluarRevision: evaluarRevision,
+    unirMotivos: unirMotivos,
+    sanitizarNombre: sanitizarNombre,
+    nombreArchivo: nombreArchivo,
+    subcarpetaAnioMes: subcarpetaAnioMes,
+    decidirSiIgnorarAdjunto: decidirSiIgnorarAdjunto,
+    parsearConfigPlana: parsearConfigPlana,
+    consultaIncluyeEtiqueta: consultaIncluyeEtiqueta,
+    cupoTrasConsumo: cupoTrasConsumo,
+    decidirReintento: decidirReintento,
+    esperaReintentoMs: esperaReintentoMs,
+    ocultarSecreto: ocultarSecreto,
+    promptExtraccion: promptExtraccion,
+    construirEsquemaRespuesta: construirEsquemaRespuesta,
+    construirCuerpoGemini: construirCuerpoGemini,
+    interpretarRespuestaGemini: interpretarRespuestaGemini,
+    normalizarExtraccion: normalizarExtraccion,
+    extraccionVacia: extraccionVacia,
+    textoTipoMwst: textoTipoMwst,
+    prepararFila: prepararFila,
+    textoAviso: textoAviso,
+    asuntoAviso: asuntoAviso,
+    formatoImporte: formatoImporte,
+    formatoPorcentaje: formatoPorcentaje
+  };
+}

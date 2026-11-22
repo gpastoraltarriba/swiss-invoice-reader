@@ -1,0 +1,716 @@
+'use strict';
+
+// Gmail, Drive, la hoja y la llamada a Gemini.
+// La decisión de «Revisar» no está aquí: está en Logica.gs, que es lo que cubren los tests.
+
+function procesarBandeja() {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) {
+    Logger.log('Otra pasada está en curso. Esta se salta.');
+    return resumenVacio({ ocupado: true });
+  }
+  try {
+    return procesarBandejaConLock();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function resumenVacio(extra) {
+  var base = {
+    ocupado: false,
+    sinClave: false,
+    nuevas: 0,
+    paraRevisar: 0,
+    errores: 0,
+    ignoradas: 0,
+    pendientes: 0,
+    llamadas: 0
+  };
+  if (!extra) return base;
+  var claves = Object.keys(extra);
+  for (var i = 0; i < claves.length; i++) base[claves[i]] = extra[claves[i]];
+  return base;
+}
+
+function procesarBandejaConLock() {
+  var resumen = resumenVacio();
+  var props = PropertiesService.getScriptProperties();
+  var clave = props.getProperty('GEMINI_API_KEY');
+  if (!clave || !String(clave).trim()) {
+    resumen.sinClave = true;
+    registrar('ERROR', 'Falta GEMINI_API_KEY en las propiedades del script. Sin esa clave no puedo leer facturas.');
+    return resumen;
+  }
+  clave = String(clave).trim();
+
+  var config = leerConfig();
+  if (!consultaIncluyeEtiqueta(config.consultaGmail, config.etiquetaProcesadas)) {
+    registrar('AVISO', 'La búsqueda de Gmail no excluye la etiqueta «' + config.etiquetaProcesadas + '». Así puedes volver a procesar los mismos correos.');
+  }
+
+  var libro = obtenerLibro();
+  var hoja = asegurarHojaFacturas(libro);
+  var ids = idsInternos(hoja);
+  var existentes = filasParaDuplicados(hoja);
+  var etiquetaOk = asegurarEtiqueta(config.etiquetaProcesadas);
+  var etiquetaErr = asegurarEtiqueta(config.etiquetaError);
+  var carpeta;
+  try {
+    carpeta = asegurarCarpetaRaiz(config, { forzarNueva: false });
+  } catch (eCarpeta) {
+    registrar('ERROR', 'No pude abrir la carpeta de Drive: ' + eCarpeta.message);
+    return resumen;
+  }
+
+  var hoy = Utilities.formatDate(new Date(), zonaHoraria(), 'yyyy-MM-dd');
+  var cupo = leerCupo(hoy);
+  var margen = cupoTrasConsumo(cupo, config.maxPorEjecucion, config.maxPorDia, hoy);
+  if (margen.consumir <= 0) {
+    var yaAvisado = props.getProperty('CUPOS_AVISADO');
+    if (yaAvisado !== hoy) {
+      registrar('AVISO', 'Cupo diario agotado (' + config.maxPorDia + '). El resto de facturas espera a mañana. Puedes subir «Máximo por día» en Config si tu cuenta de Gemini lo permite.');
+      props.setProperty('CUPOS_AVISADO', hoy);
+    }
+    resumen.pendientes = 1;
+    return resumen;
+  }
+
+  var hilos;
+  try {
+    hilos = GmailApp.search(config.consultaGmail, 0, Math.min(50, Math.max(margen.consumir * 3, 10)));
+  } catch (eBusqueda) {
+    registrar('ERROR', 'No pude buscar en Gmail: ' + eBusqueda.message);
+    return resumen;
+  }
+
+  var avisos = [];
+  var llamadas = 0;
+  var ctx = {
+    config: config,
+    clave: clave,
+    carpeta: carpeta,
+    hoja: hoja,
+    ids: ids,
+    existentes: existentes,
+    etiquetaOk: etiquetaOk,
+    etiquetaErr: etiquetaErr,
+    tope: margen.consumir,
+    avisos: avisos,
+    resumen: resumen
+  };
+
+  for (var i = 0; i < hilos.length && llamadas < margen.consumir; i++) {
+    ctx.llamadas = llamadas;
+    var resultado = procesarHilo(hilos[i], ctx);
+    llamadas = resultado.llamadas;
+    if (resultado.parar) break;
+  }
+
+  if (llamadas > 0) guardarCupo(cupoTrasConsumo(cupo, llamadas, config.maxPorDia, hoy));
+  resumen.llamadas = llamadas;
+
+  if (config.avisarPorEmail && correoValido(config.emailAvisos) && avisos.length) {
+    try {
+      MailApp.sendEmail(config.emailAvisos, asuntoAviso(avisos.length), textoAviso(avisos));
+    } catch (eCorreo) {
+      registrar('ERROR', 'No pude enviar el aviso: ' + eCorreo.message);
+    }
+  } else if (config.avisarPorEmail && config.emailAvisos && avisos.length && !correoValido(config.emailAvisos)) {
+    registrar('AVISO', 'Hay facturas para revisar, pero «Correo de avisos» no parece un correo. No he enviado nada.');
+  }
+
+  if (resumen.nuevas || resumen.errores || resumen.paraRevisar) {
+    registrar('INFO', 'Pasada terminada. Nuevas: ' + resumen.nuevas + '. Para revisar: ' + resumen.paraRevisar + '. Errores: ' + resumen.errores + '.');
+  } else {
+    Logger.log('Pasada sin facturas nuevas.');
+  }
+  return resumen;
+}
+
+function procesarHilo(hilo, ctx) {
+  var mensajes = hilo.getMessages();
+  var huboErrorPermanente = false;
+  var quedoPendiente = false;
+  var vioFactura = false;
+  var ignoradasHilo = 0;
+  var llamadas = ctx.llamadas;
+  var parar = false;
+
+  for (var m = 0; m < mensajes.length && !parar; m++) {
+    var mensaje = mensajes[m];
+    var adjuntos = adjuntosDe(mensaje);
+    for (var a = 0; a < adjuntos.length; a++) {
+      var adj = adjuntos[a];
+      var decision = decidirSiIgnorarAdjunto({
+        fileName: adj.getName(),
+        mimeType: adj.getContentType(),
+        size: adj.getSize()
+      }, ctx.config);
+      if (decision.ignorar) {
+        ignoradasHilo++;
+        ctx.resumen.ignoradas++;
+        Logger.log('Ignoro «' + adj.getName() + '» (' + decision.motivo + ', ' + adj.getSize() + ' bytes).');
+        continue;
+      }
+      var idInterno = mensaje.getId() + '|' + adj.getName() + '|' + adj.getSize();
+      if (ctx.ids[idInterno]) {
+        vioFactura = true;
+        continue;
+      }
+      if (!decision.demasiadoGrande && llamadas >= ctx.tope) {
+        quedoPendiente = true;
+        ctx.resumen.pendientes++;
+        continue;
+      }
+
+      var resultado = procesarUnAdjunto(adj, mensaje, decision, idInterno, ctx, llamadas);
+      if (resultado.transitorio) {
+        llamadas += 1;
+        quedoPendiente = true;
+        ctx.resumen.pendientes++;
+        parar = true;
+        break;
+      }
+      ctx.ids[idInterno] = true;
+      vioFactura = true;
+      if (resultado.llamoGemini) llamadas += 1;
+      ctx.existentes.push({
+        proveedor: resultado.proveedor,
+        numero: resultado.numero,
+        total: resultado.total
+      });
+      ctx.resumen.nuevas++;
+      if (resultado.revisar) {
+        ctx.resumen.paraRevisar++;
+        ctx.avisos.push(resultado.aviso);
+      }
+      if (resultado.error) {
+        huboErrorPermanente = true;
+        ctx.resumen.errores++;
+      }
+    }
+  }
+
+  if (!quedoPendiente) {
+    hilo.addLabel(ctx.etiquetaOk);
+    if (huboErrorPermanente) hilo.addLabel(ctx.etiquetaErr);
+    if (!vioFactura && ignoradasHilo > 0) {
+      registrar('INFO', 'Un correo solo tenía logos, firmas o archivos que no son facturas. Lo he marcado como procesado.');
+    }
+  }
+  return { llamadas: llamadas, parar: parar };
+}
+
+function procesarUnAdjunto(adj, mensaje, decision, idInterno, ctx, llamadasYaHechas) {
+  var fechaRecepcion = mensaje.getDate();
+  var remitente = String(mensaje.getFrom() || '').slice(0, 300);
+  var extraccion;
+  var llamo = false;
+  var bytes = null;
+  try {
+    bytes = adj.getBytes();
+  } catch (eBytes) {
+    extraccion = extraccionVacia('No pude leer el adjunto «' + adj.getName() + '»: ' + eBytes.message);
+  }
+
+  if (!extraccion && decision.demasiadoGrande) {
+    extraccion = extraccionVacia(
+      'El archivo pesa más de ' + ctx.config.maxMb + ' MB, así que no lo he enviado a Gemini. Reenvíalo más pequeño (una foto comprimida o un PDF).'
+    );
+  } else if (!extraccion) {
+    try {
+      if (llamadasYaHechas > 0 && ctx.config.pausaEntreLlamadasMs > 0) {
+        Utilities.sleep(ctx.config.pausaEntreLlamadasMs);
+      }
+      var base64 = Utilities.base64Encode(bytes);
+      var texto = llamarGemini(base64, decision.mime, ctx.clave, ctx.config);
+      llamo = true;
+      extraccion = interpretarRespuestaGemini(texto);
+    } catch (e) {
+      if (e.transitorio) {
+        registrar('AVISO', 'Gemini no está disponible ahora (' + (e.codigo || 'red') + '). Dejo el correo sin la etiqueta de procesadas para reintentarlo. ' + ocultarSecreto(e.message, ctx.clave));
+        return { transitorio: true, llamoGemini: true };
+      }
+      llamo = true;
+      extraccion = extraccionVacia(ocultarSecreto(e.message, ctx.clave));
+    }
+  }
+
+  var preparada = prepararFila(extraccion, {
+    fechaRecepcion: fechaRecepcion,
+    extension: decision.extension
+  }, ctx.config, ctx.existentes);
+
+  var url = '';
+  var guardado = false;
+  try {
+    var carpetaMes = obtenerSubcarpeta(ctx.carpeta, preparada.subcarpeta);
+    var nombre = nombreDisponible(carpetaMes, preparada.nombreArchivo);
+    var blob = Utilities.newBlob(bytes || adj.getBytes(), decision.mime || adj.getContentType(), nombre);
+    var archivo = carpetaMes.createFile(blob);
+    url = archivo.getUrl();
+    guardado = true;
+  } catch (eDrive) {
+    preparada.revisar = true;
+    preparada.motivos = preparada.motivos.concat(['No pude guardar el archivo en Drive: ' + eDrive.message]);
+    registrar('ERROR', 'No pude guardar el archivo en Drive: ' + eDrive.message);
+  }
+
+  anadirFilaFactura(ctx.hoja, {
+    fechaRecepcion: fechaRecepcion,
+    remitente: remitente,
+    proveedor: preparada.proveedor,
+    fecha: preparada.fecha,
+    numero: preparada.numero,
+    neto: preparada.neto,
+    textoTipoMwst: preparada.textoTipoMwst,
+    mwst: preparada.mwst,
+    total: preparada.total,
+    moneda: preparada.moneda,
+    confianza: preparada.confianza,
+    urlArchivo: url,
+    revisar: preparada.revisar,
+    motivos: preparada.motivos,
+    idioma: preparada.idioma,
+    idInterno: idInterno
+  });
+
+  var detalle = (preparada.proveedor || adj.getName()) + (preparada.numero ? ' nº ' + preparada.numero : '');
+  if (preparada.idioma) detalle += ' (' + preparada.idioma + ')';
+  registrar(preparada.error || !guardado ? 'ERROR' : 'OK', detalle + ' — ' + (preparada.revisar ? unirMotivos(preparada.motivos) : 'leída'));
+
+  return {
+    transitorio: false,
+    llamoGemini: llamo,
+    revisar: preparada.revisar,
+    error: !!(preparada.error || !guardado),
+    proveedor: preparada.proveedor,
+    numero: preparada.numero,
+    total: preparada.total,
+    aviso: {
+      proveedor: preparada.proveedor,
+      numero: preparada.numero,
+      total: preparada.total,
+      moneda: preparada.moneda,
+      motivos: preparada.motivos,
+      url: url
+    }
+  };
+}
+
+function adjuntosDe(mensaje) {
+  try {
+    return mensaje.getAttachments({ includeInlineImages: true, includeAttachments: true });
+  } catch (e) {
+    return mensaje.getAttachments();
+  }
+}
+
+function llamarGemini(base64, mime, clave, config) {
+  try {
+    return pedirAGemini(base64, mime, clave, config, config.pensamiento);
+  } catch (e) {
+    // Algunos modelos rechazan el presupuesto 0. Una segunda llamada, sin ese campo, evita dejar todas las filas en error.
+    if (e.codigo === 400 && config.pensamiento === 0 && /think/i.test(e.message || '')) {
+      registrar('AVISO', 'Este modelo no acepta «Pensamiento de Gemini» en 0. Lo reintento sin ese ajuste. Si vuelve a pasar, pon 128 en Config.');
+      return pedirAGemini(base64, mime, clave, config, null);
+    }
+    throw e;
+  }
+}
+
+function pedirAGemini(base64, mime, clave, config, pensamiento) {
+  var url = 'https://generativelanguage.googleapis.com/v1beta/models/'
+    + encodeURIComponent(config.modeloGemini)
+    + ':generateContent?key=' + encodeURIComponent(clave);
+  var ajustes = pensamiento == null ? {} : { pensamiento: pensamiento };
+  var cuerpo = construirCuerpoGemini(base64, mime, ajustes);
+  var opciones = {
+    method: 'post',
+    contentType: 'application/json',
+    payload: JSON.stringify(cuerpo),
+    muteHttpExceptions: true
+  };
+  var max = config.intentosGemini || 3;
+  var ultimoTexto = '';
+  var ultimoCodigo = 0;
+
+  for (var i = 1; i <= max; i++) {
+    var res;
+    try {
+      res = UrlFetchApp.fetch(url, opciones);
+    } catch (eRed) {
+      if (i < max) {
+        Utilities.sleep(esperaReintentoMs(i, 2000));
+        continue;
+      }
+      var errorRed = new Error('No pude conectar con Gemini: ' + eRed.message);
+      errorRed.transitorio = true;
+      errorRed.codigo = 0;
+      throw errorRed;
+    }
+    ultimoCodigo = res.getResponseCode();
+    ultimoTexto = ocultarSecreto(res.getContentText() || '', clave);
+    if (ultimoCodigo === 200) return ultimoTexto;
+    if (decidirReintento(ultimoCodigo) && i < max) {
+      Utilities.sleep(esperaReintentoMs(i, 2000));
+      continue;
+    }
+    break;
+  }
+
+  var detalle = '';
+  try {
+    var json = JSON.parse(ultimoTexto);
+    if (json.error && json.error.message) detalle = json.error.message;
+  } catch (eJson) {
+    detalle = ultimoTexto.slice(0, 300);
+  }
+  var error = new Error(recortar('Gemini respondió ' + ultimoCodigo + (detalle ? '. ' + detalle : '.'), 400));
+  error.transitorio = decidirReintento(ultimoCodigo);
+  error.codigo = ultimoCodigo;
+  throw error;
+}
+
+function obtenerLibro() {
+  var activo = null;
+  try {
+    activo = SpreadsheetApp.getActiveSpreadsheet();
+  } catch (e) {
+    activo = null;
+  }
+  if (activo) return activo;
+  var prop = PropertiesService.getScriptProperties().getProperty('ID_HOJA');
+  if (prop) return SpreadsheetApp.openById(prop);
+  throw new Error('No encuentro la hoja. Ábrela y ejecuta setup desde el menú Facturas en orden.');
+}
+
+function leerConfig() {
+  var libro = obtenerLibro();
+  var hoja = libro.getSheetByName('Config');
+  if (!hoja || hoja.getLastRow() < 1) return configDefecto();
+  return parsearConfigPlana(hoja.getRange(1, 1, hoja.getLastRow(), 2).getValues());
+}
+
+function leerValorConfig(libro, clave) {
+  var hoja = libro.getSheetByName('Config');
+  if (!hoja || hoja.getLastRow() < 1) return '';
+  var datos = hoja.getRange(1, 1, hoja.getLastRow(), 2).getValues();
+  var buscada = String(clave).trim().toUpperCase();
+  for (var i = 0; i < datos.length; i++) {
+    if (String(datos[i][0]).trim().toUpperCase() === buscada) return datos[i][1] == null ? '' : String(datos[i][1]).trim();
+  }
+  return '';
+}
+
+function ponerValorConfig(libro, clave, valor, soloSiVacio) {
+  var hoja = libro.getSheetByName('Config');
+  if (!hoja || hoja.getLastRow() < 1) return;
+  var datos = hoja.getRange(1, 1, hoja.getLastRow(), 2).getValues();
+  var buscada = String(clave).trim().toUpperCase();
+  for (var i = 0; i < datos.length; i++) {
+    if (String(datos[i][0]).trim().toUpperCase() === buscada) {
+      if (!soloSiVacio || datos[i][1] === '' || datos[i][1] === null) {
+        hoja.getRange(i + 1, 2).setValue(valor);
+      }
+      return;
+    }
+  }
+}
+
+function asegurarHojaFacturas(libro) {
+  var hoja = libro.getSheetByName('Facturas');
+  if (!hoja) {
+    var hojas = libro.getSheets();
+    if (hojas.length === 1 && hojas[0].getLastRow() === 0) {
+      hojas[0].setName('Facturas');
+      hoja = hojas[0];
+    } else {
+      hoja = libro.insertSheet('Facturas', 0);
+    }
+  }
+  var columnas = columnasFacturas();
+  var actuales = hoja.getRange(1, 1, 1, columnas.length).getValues()[0];
+  var vacia = true;
+  for (var i = 0; i < actuales.length; i++) {
+    if (actuales[i] !== '' && actuales[i] != null) vacia = false;
+  }
+  if (vacia) {
+    hoja.getRange(1, 1, 1, columnas.length).setValues([columnas]);
+  } else {
+    for (var c = 0; c < columnas.length; c++) {
+      if (!actuales[c]) hoja.getRange(1, c + 1).setValue(columnas[c]);
+    }
+  }
+  aplicarFormatoFacturas(hoja);
+  return hoja;
+}
+
+function aplicarFormatoFacturas(hoja) {
+  hoja.setFrozenRows(1);
+  hoja.setTabColor('#1B3A4B');
+  hoja.getRange('A:A').setNumberFormat('dd/mm/yyyy hh:mm');
+  hoja.getRange('D:D').setNumberFormat('dd/mm/yyyy');
+  hoja.getRange('F:F').setNumberFormat('#,##0.00');
+  hoja.getRange('H:I').setNumberFormat('#,##0.00');
+  hoja.getRange('K:K').setNumberFormat('0.00');
+  hoja.getRange('G:G').setWrap(true);
+  hoja.getRange('N:N').setWrap(true);
+  hoja.setColumnWidth(1, 150);
+  hoja.setColumnWidth(2, 220);
+  hoja.setColumnWidth(3, 200);
+  hoja.setColumnWidth(4, 110);
+  hoja.setColumnWidth(5, 130);
+  hoja.setColumnWidth(6, 100);
+  hoja.setColumnWidth(7, 240);
+  hoja.setColumnWidth(8, 100);
+  hoja.setColumnWidth(9, 100);
+  hoja.setColumnWidth(10, 80);
+  hoja.setColumnWidth(11, 100);
+  hoja.setColumnWidth(12, 120);
+  hoja.setColumnWidth(13, 90);
+  hoja.setColumnWidth(14, 360);
+  hoja.setColumnWidth(15, 80);
+  hoja.getRange(1, 1, 1, 16).setFontWeight('bold').setBackground('#1B3A4B').setFontColor('#ffffff');
+  hoja.getRange(1, 16).setNote('Lo usa el script para no cargar dos veces el mismo adjunto. No lo borres ni lo enseñes: está oculta a propósito.');
+  hoja.hideColumns(16);
+  if (hoja.getMaxRows() > 1) {
+    hoja.getRange(2, 13, hoja.getMaxRows() - 1, 1).insertCheckboxes();
+  }
+  asegurarFormatoCondicional(hoja);
+  if (!hoja.getFilter()) {
+    try {
+      hoja.getRange('A1:O').createFilter();
+    } catch (eFiltro) {
+      Logger.log('No pude crear el filtro: ' + eFiltro);
+    }
+  }
+}
+
+function asegurarFormatoCondicional(hoja) {
+  var reglas = hoja.getConditionalFormatRules();
+  var filtradas = [];
+  for (var i = 0; i < reglas.length; i++) {
+    var condicion = reglas[i].getBooleanCondition();
+    var valores = condicion ? condicion.getCriteriaValues() : [];
+    var texto = valores && valores.length ? String(valores[0]) : '';
+    if (texto.indexOf('$M2=TRUE') === -1 && texto.indexOf('$M2=VERDADERO') === -1) filtradas.push(reglas[i]);
+  }
+  var regla = SpreadsheetApp.newConditionalFormatRule()
+    .whenFormulaSatisfied('=$M2=TRUE')
+    .setBackground(COLOR_REVISION)
+    .setRanges([hoja.getRange('A2:O')])
+    .build();
+  filtradas.push(regla);
+  hoja.setConditionalFormatRules(filtradas);
+}
+
+function asegurarHojaConfig(libro) {
+  var plantilla = filasConfigInicial();
+  var hoja = libro.getSheetByName('Config');
+  if (!hoja) hoja = libro.insertSheet('Config');
+  hoja.setTabColor('#6B7C73');
+  if (hoja.getLastRow() === 0) {
+    hoja.getRange(1, 1, plantilla.length, 3).setValues(plantilla);
+    formatoConfig(hoja);
+    return hoja;
+  }
+  var ultima = hoja.getLastRow();
+  var datos = hoja.getRange(1, 1, ultima, 3).getValues();
+  var posicion = {};
+  for (var i = 0; i < datos.length; i++) {
+    posicion[String(datos[i][0]).trim().toUpperCase()] = i + 1;
+  }
+  if (!posicion.CLAVE) hoja.getRange(1, 1, 1, 3).setValues([plantilla[0]]);
+  var faltan = [];
+  for (var f = 1; f < plantilla.length; f++) {
+    var clave = String(plantilla[f][0]).trim().toUpperCase();
+    if (!posicion[clave]) faltan.push(plantilla[f]);
+    else hoja.getRange(posicion[clave], 3).setValue(plantilla[f][2]);
+  }
+  if (faltan.length) hoja.getRange(hoja.getLastRow() + 1, 1, faltan.length, 3).setValues(faltan);
+  formatoConfig(hoja);
+  return hoja;
+}
+
+function formatoConfig(hoja) {
+  hoja.setFrozenRows(1);
+  hoja.setColumnWidth(1, 250);
+  hoja.setColumnWidth(2, 320);
+  hoja.setColumnWidth(3, 560);
+  hoja.getRange('C:C').setWrap(true);
+  hoja.getRange('1:1').setFontWeight('bold').setBackground('#1B3A4B').setFontColor('#ffffff');
+  if (hoja.getMaxRows() > 1) hoja.getRange(2, 1, hoja.getMaxRows() - 1, 1).setFontWeight('bold');
+}
+
+function asegurarHojaRegistro(libro) {
+  var hoja = libro.getSheetByName('Registro');
+  if (!hoja) hoja = libro.insertSheet('Registro');
+  hoja.setTabColor('#C4B59A');
+  if (hoja.getLastRow() === 0 || hoja.getRange(1, 1).getValue() === '') {
+    hoja.getRange(1, 1, 1, 3).setValues([['Fecha', 'Nivel', 'Detalle']]);
+  }
+  hoja.setFrozenRows(1);
+  hoja.getRange('A:A').setNumberFormat('dd/mm/yyyy hh:mm');
+  hoja.setColumnWidth(1, 160);
+  hoja.setColumnWidth(2, 90);
+  hoja.setColumnWidth(3, 680);
+  hoja.getRange('C:C').setWrap(true);
+  hoja.getRange('1:1').setFontWeight('bold').setBackground('#1B3A4B').setFontColor('#ffffff');
+  return hoja;
+}
+
+function idsInternos(hoja) {
+  var mapa = {};
+  var ultima = hoja.getLastRow();
+  if (ultima < 2) return mapa;
+  var valores = hoja.getRange(2, 16, ultima - 1, 1).getValues();
+  for (var i = 0; i < valores.length; i++) {
+    if (valores[i][0]) mapa[String(valores[i][0])] = true;
+  }
+  return mapa;
+}
+
+function filasParaDuplicados(hoja) {
+  var ultima = hoja.getLastRow();
+  if (ultima < 2) return [];
+  var valores = hoja.getRange(2, 1, ultima - 1, 9).getValues();
+  var filas = [];
+  for (var i = 0; i < valores.length; i++) {
+    filas.push({
+      proveedor: valores[i][2],
+      numero: valores[i][4],
+      total: valores[i][8] === '' ? null : valores[i][8]
+    });
+  }
+  return filas;
+}
+
+function anadirFilaFactura(hoja, datos) {
+  var fila = hoja.getLastRow() + 1;
+  hoja.getRange(fila, 1, 1, 16).setValues([[
+    datos.fechaRecepcion || new Date(),
+    datos.remitente || '',
+    datos.proveedor || '',
+    isoAFechaHoja(datos.fecha),
+    datos.numero || '',
+    datos.neto === null || datos.neto === undefined ? '' : datos.neto,
+    datos.textoTipoMwst || '',
+    datos.mwst === null || datos.mwst === undefined ? '' : datos.mwst,
+    datos.total === null || datos.total === undefined ? '' : datos.total,
+    datos.moneda || '',
+    datos.confianza === null || datos.confianza === undefined ? '' : datos.confianza,
+    '',
+    false,
+    unirMotivos(datos.motivos),
+    datos.idioma || '',
+    datos.idInterno || ''
+  ]]);
+  if (datos.urlArchivo) {
+    hoja.getRange(fila, 12).setRichTextValue(
+      SpreadsheetApp.newRichTextValue().setText('Ver archivo').setLinkUrl(datos.urlArchivo).build()
+    );
+  }
+  hoja.getRange(fila, 13).insertCheckboxes();
+  hoja.getRange(fila, 13).setValue(datos.revisar === true);
+  pintarFila(hoja, fila, datos.revisar === true);
+  return fila;
+}
+
+function isoAFechaHoja(iso) {
+  var normal = normalizarFechaIso(iso);
+  if (!normal) return '';
+  var p = normal.split('-');
+  return new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2]), 12, 0, 0);
+}
+
+function registrar(nivel, detalle) {
+  var texto = String(detalle || '').slice(0, 2000);
+  Logger.log(nivel + ' ' + texto);
+  try {
+    var libro = obtenerLibro();
+    var hoja = libro.getSheetByName('Registro');
+    if (!hoja) hoja = asegurarHojaRegistro(libro);
+    hoja.appendRow([new Date(), nivel, texto]);
+  } catch (e) {
+    Logger.log('No pude escribir en Registro: ' + e);
+  }
+}
+
+function asegurarCarpetaRaiz(config, opciones) {
+  var opt = opciones || {};
+  if (config.idCarpeta && !opt.forzarNueva) {
+    try {
+      return DriveApp.getFolderById(config.idCarpeta);
+    } catch (e) {
+      registrar('AVISO', 'No encuentro la carpeta guardada. Busco o creo «' + config.nombreCarpeta + '».');
+    }
+  }
+  if (!opt.forzarNueva) {
+    var existentes = DriveApp.getFoldersByName(config.nombreCarpeta);
+    if (existentes.hasNext()) return existentes.next();
+    return DriveApp.createFolder(config.nombreCarpeta);
+  }
+  var nombre = config.nombreCarpeta;
+  var titulo = opt.tituloHoja ? sanitizarNombre(opt.tituloHoja).replace(/_/g, ' ') : '';
+  if (DriveApp.getFoldersByName(nombre).hasNext()) {
+    nombre = config.nombreCarpeta + (titulo ? ' — ' + titulo : ' — copia');
+  }
+  var n = 2;
+  var candidato = nombre;
+  while (DriveApp.getFoldersByName(candidato).hasNext() && n < 50) {
+    candidato = nombre + ' ' + n;
+    n++;
+  }
+  return DriveApp.createFolder(candidato);
+}
+
+function obtenerSubcarpeta(raiz, nombre) {
+  var it = raiz.getFoldersByName(nombre);
+  if (it.hasNext()) return it.next();
+  return raiz.createFolder(nombre);
+}
+
+function nombreDisponible(carpeta, nombre) {
+  if (!carpeta.getFilesByName(nombre).hasNext()) return nombre;
+  var punto = nombre.lastIndexOf('.');
+  var base = punto > 0 ? nombre.slice(0, punto) : nombre;
+  var ext = punto > 0 ? nombre.slice(punto) : '';
+  var i = 2;
+  var candidato = base + '_' + i + ext;
+  while (carpeta.getFilesByName(candidato).hasNext() && i < 50) {
+    i++;
+    candidato = base + '_' + i + ext;
+  }
+  return candidato;
+}
+
+function asegurarEtiqueta(nombre) {
+  var etiqueta = GmailApp.getUserLabelByName(nombre);
+  if (!etiqueta) etiqueta = GmailApp.createLabel(nombre);
+  return etiqueta;
+}
+
+function leerCupo(hoy) {
+  var raw = PropertiesService.getScriptProperties().getProperty('CUPOS_DIA') || '';
+  var partes = String(raw).split('|');
+  if (partes[0] !== hoy) return { fecha: hoy, usados: 0 };
+  return { fecha: hoy, usados: Number(partes[1]) || 0 };
+}
+
+function guardarCupo(estado) {
+  PropertiesService.getScriptProperties().setProperty('CUPOS_DIA', estado.fecha + '|' + estado.usados);
+}
+
+function zonaHoraria() {
+  try {
+    return Session.getScriptTimeZone() || 'Europe/Zurich';
+  } catch (e) {
+    return 'Europe/Zurich';
+  }
+}
+
+function correoValido(email) {
+  return /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(String(email || '').trim());
+}
