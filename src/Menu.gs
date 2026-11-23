@@ -12,6 +12,7 @@ function onOpen() {
     .createMenu('Facturas en orden')
     .addItem('Procesar ahora', 'procesarAhora')
     .addItem('Revisar configuración', 'revisarConfiguracion')
+    .addItem('Preparar para un cliente nuevo…', 'prepararClienteNuevo')
     .addItem('Reanudar Gemini ahora', 'reanudarGemini')
     .addItem('Enviar resumen de un mes…', 'menuEnviarResumen')
     .addSeparator()
@@ -244,4 +245,100 @@ function valorRevisar(valor) {
   if (valor === true) return true;
   var s = String(valor || '').trim().toUpperCase();
   return s === 'TRUE' || s === 'VERDADERO' || s === 'SÍ' || s === 'SI';
+}
+
+// Prepara una copia de la hoja para un cliente nuevo: datos del cliente, carpeta propia,
+// hoja vacía, sin restos del cliente anterior. Se ejecuta en la copia, con la sesión
+// iniciada en la cuenta de Google que recibirá las facturas de ese cliente.
+function prepararClienteNuevo() {
+  var ui = SpreadsheetApp.getUi();
+  var libro = libroActivo();
+  if (!libro) return;
+
+  function preguntar(titulo, texto) {
+    var r = ui.prompt(titulo, texto, ui.ButtonSet.OK_CANCEL);
+    if (r.getSelectedButton() !== ui.Button.OK) return null;
+    return String(r.getResponseText() || '').trim();
+  }
+
+  var aviso = ui.alert('Cliente nuevo',
+    'Esto prepara ESTA hoja para un cliente nuevo: borra las facturas y el registro que tenga, crea su carpeta en Drive y quita el token de bexio del cliente anterior.\n\n' +
+    'Hazlo en una copia de la plantilla (Archivo → Hacer una copia), con la sesión iniciada en la cuenta de Google que recibirá las facturas del cliente.\n\n¿Seguimos?',
+    ui.ButtonSet.YES_NO);
+  if (aviso !== ui.Button.YES) return;
+
+  var negocio = preguntar('Cliente nuevo (1/3)', 'Nombre del negocio (por ejemplo: Restaurante Sonne).');
+  if (negocio === null) return;
+  var correoCliente = preguntar('Cliente nuevo (2/3)', 'Correo del cliente. Recibe los avisos de facturas para revisar y el resumen mensual.');
+  if (correoCliente === null) return;
+  var correoGestor = preguntar('Cliente nuevo (3/3)', 'Correo del gestor o asesor (opcional). Recibe el resumen mensual. Varios, separados por comas.');
+  if (correoGestor === null) return;
+
+  var problemas = validarClienteNuevo({ negocio: negocio, correoCliente: correoCliente, correoGestor: correoGestor });
+  if (problemas.length) {
+    avisarUi('Cliente nuevo', 'No he cambiado nada:\n' + problemas.join('\n') + '\nVuelve a empezar desde el menú.');
+    return;
+  }
+
+  var activar = ui.alert('Cliente nuevo',
+    '¿Empiezo ya a leer el correo de esta cuenta cada 5 minutos?\n\nSí: el cliente ya puede mandar facturas.\nNo: lo dejo todo preparado y lo activas luego con «Instalar activador».',
+    ui.ButtonSet.YES_NO) === ui.Button.YES;
+
+  // 1. Restos del cliente anterior.
+  var props = PropertiesService.getScriptProperties();
+  propiedadesDeCliente().forEach(function (p) { props.deleteProperty(p); });
+  quitarActivadorSilencioso();
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === 'resumenMensualAutomatico') ScriptApp.deleteTrigger(t);
+  });
+
+  // 2. Pestañas: Facturas y Registro vacías, Config con los datos del cliente.
+  asegurarZonaHoraria(libro);
+  var hoja = asegurarHojaFacturas(libro);
+  var ultima = ultimaFilaConDatos(hoja);
+  if (ultima >= 2) {
+    var rango = hoja.getRange(2, 1, ultima - 1, 16);
+    rango.clearContent();
+    rango.setBackground(COLOR_NORMAL);
+    hoja.getRange(2, 13, ultima - 1, 1).insertCheckboxes();
+  }
+  var registro = asegurarHojaRegistro(libro);
+  if (registro.getLastRow() > 1) registro.getRange(2, 1, registro.getLastRow() - 1, 3).clearContent();
+  asegurarHojaConfig(libro);
+
+  var nombreCarpeta = nombreCarpetaCliente(negocio);
+  ponerValorConfig(libro, 'Nombre de la carpeta', nombreCarpeta, false);
+  ponerValorConfig(libro, 'Id de la carpeta', '', false);
+  ponerValorConfig(libro, 'Id de la hoja', libro.getId(), false);
+  ponerValorConfig(libro, 'Correo de avisos', listaCorreos(correoCliente).join(', '), false);
+  ponerValorConfig(libro, 'Correo del gestor', listaCorreos(correoGestor).join(', '), false);
+  ponerValorConfig(libro, 'Enviar a bexio', 'NO', false);
+  libro.rename('Facturas — ' + negocio);
+  props.setProperty('ID_HOJA', libro.getId());
+
+  // 3. Carpeta, etiquetas y activadores.
+  var config = leerConfig();
+  config.idCarpeta = '';
+  var carpeta = asegurarCarpetaRaiz(config, { forzarNueva: false });
+  ponerValorConfig(libro, 'Id de la carpeta', carpeta.getId(), false);
+  asegurarEtiqueta(config.etiquetaProcesadas);
+  asegurarEtiqueta(config.etiquetaError);
+  if (activar) {
+    ScriptApp.newTrigger('procesarBandeja').timeBased().everyMinutes(5).create();
+    asegurarActivadorResumen();
+  }
+
+  registrar('INFO', 'Hoja preparada para ' + negocio + '. Carpeta «' + carpeta.getName() + '». Lectura automática: ' + (activar ? 'sí' : 'no') + '.');
+  var clave = props.getProperty('GEMINI_API_KEY');
+  var cuenta = '';
+  try { cuenta = Session.getEffectiveUser().getEmail(); } catch (e) { cuenta = ''; }
+  avisarUi('Cliente nuevo', [
+    'Listo: «' + libro.getName() + '».',
+    'Carpeta de Drive: ' + carpeta.getName(),
+    'Avisos y resumen a: ' + [listaCorreos(correoCliente).join(', '), listaCorreos(correoGestor).join(', ')].filter(function (x) { return x; }).join(' · '),
+    activar ? 'Leo el correo cada 5 minutos y el día 1 envío el resumen del mes.' : 'La lectura automática está parada. Actívala con «Instalar activador» cuando el cliente esté listo.',
+    cuenta ? 'Las facturas se leen del Gmail de: ' + cuenta + '. El cliente las reenvía ahí.' : '',
+    clave && String(clave).trim() ? 'La clave de Gemini está guardada.' : 'Falta la clave de Gemini: editor → Propiedades del script → GEMINI_API_KEY.',
+    'bexio: cuando el cliente lo quiera, Conectar con bexio y pon «Enviar a bexio» en SI.'
+  ].filter(function (x) { return x; }).join('\n'));
 }

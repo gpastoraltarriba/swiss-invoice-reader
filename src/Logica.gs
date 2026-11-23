@@ -1277,8 +1277,48 @@ function mensajeErrorBexio(codigo, texto) {
   return 'bexio respondió ' + codigo + (detalle ? ': ' + detalle : '') + (pista ? '. ' + pista : '');
 }
 
+
+// ---------------------------------------------------------------------------
+// Cliente nuevo: ayudas puras para preparar una copia de la hoja.
+
+function nombreCarpetaCliente(negocio) {
+  var n = String(negocio || '').replace(/\s+/g, ' ').trim();
+  return n ? 'Facturas — ' + n : 'Facturas recibidas';
+}
+
+function listaCorreos(texto) {
+  return String(texto || '').split(/[,;\s]+/).map(function (c) { return c.trim(); }).filter(function (c) { return c; });
+}
+
+function correoParece(c) {
+  return /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(String(c || '').trim());
+}
+
+// Devuelve los problemas en frases cortas; vacío = todo bien.
+function validarClienteNuevo(datos) {
+  var d = datos || {};
+  var problemas = [];
+  if (!String(d.negocio || '').trim()) problemas.push('Falta el nombre del negocio.');
+  var cliente = listaCorreos(d.correoCliente);
+  if (!cliente.length) problemas.push('Falta el correo del cliente.');
+  cliente.concat(listaCorreos(d.correoGestor)).forEach(function (c) {
+    if (!correoParece(c)) problemas.push('«' + c + '» no parece un correo.');
+  });
+  return problemas;
+}
+
+// Propiedades del script que son de un cliente concreto y no deben pasar a otro.
+// GEMINI_API_KEY se queda: es la clave del servicio, la misma para todos.
+function propiedadesDeCliente() {
+  return ['BEXIO_TOKEN', 'ID_HOJA', 'PAUSA_GEMINI', 'CUPOS_DIA', 'CUPOS_AVISADO', 'AVISO_CONFIG', 'ACTIVADOR_RESUMEN'];
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
+    nombreCarpetaCliente: nombreCarpetaCliente,
+    listaCorreos: listaCorreos,
+    validarClienteNuevo: validarClienteNuevo,
+    propiedadesDeCliente: propiedadesDeCliente,
     idDriveDeUrl: idDriveDeUrl,
     idBexioDeDescripcion: idBexioDeDescripcion,
     marcarDescripcionBexio: marcarDescripcionBexio,
