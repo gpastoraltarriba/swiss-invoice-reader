@@ -196,6 +196,7 @@ function textoResumen(resumen) {
   if (!resumen) return 'No hay resultado.';
   if (resumen.ocupado) return 'Otra pasada estaba en curso. No he hecho nada. Espera un minuto y vuelve a intentarlo.';
   if (resumen.sinClave) return 'Falta GEMINI_API_KEY en las propiedades del script. Sin esa clave no puedo leer facturas.';
+  if (resumen.errorConfig) return 'Gemini no acepta la configuración (modelo o clave). No he añadido filas ni marcado correos. Mira la pestaña Registro y revisa Config.';
   if (resumen.cupoGemini) return 'Se ha acabado el cupo diario de Gemini. Las facturas pendientes se leerán solas cuando se renueve (hacia las 09:00). No hace falta pulsar nada.';
   var lineas = [
     'Facturas nuevas: ' + resumen.nuevas,

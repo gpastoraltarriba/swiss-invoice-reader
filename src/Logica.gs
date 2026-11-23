@@ -679,6 +679,13 @@ function primerMensajeNuevoEnHilo(idsMensajes, conFila) {
   return ultimo + 1 < idsMensajes.length ? ultimo + 1 : -1;
 }
 
+// 401/403/404 (o una clave no válida) no dependen de la factura: son la clave o el modelo.
+// No se escribe fila ni se etiqueta el correo; se avisa y se espera a que se arregle Config.
+function esErrorDeConfiguracion(codigo, texto) {
+  if (codigo === 401 || codigo === 403 || codigo === 404) return true;
+  return codigo === 400 && /api[ _-]?key|API_KEY_INVALID/i.test(String(texto || ''));
+}
+
 // Pasa una etiqueta de Gmail al formato de búsqueda: label:mi-etiqueta
 function etiquetaParaBusqueda(nombre) {
   return String(nombre || '').trim().replace(/[\s\/]+/g, '-');
@@ -1008,6 +1015,7 @@ if (typeof module !== 'undefined' && module.exports) {
     pausaCupoActiva: pausaCupoActiva,
     primerMensajeNuevoEnHilo: primerMensajeNuevoEnHilo,
     etiquetaParaBusqueda: etiquetaParaBusqueda,
+    esErrorDeConfiguracion: esErrorDeConfiguracion,
     configDefecto: configDefecto,
     columnasFacturas: columnasFacturas,
     filasConfigInicial: filasConfigInicial,

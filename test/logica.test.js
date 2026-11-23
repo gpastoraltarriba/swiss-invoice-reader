@@ -659,3 +659,19 @@ describe('respuestas en hilos ya procesados', () => {
     assert.equal(etiquetaParaBusqueda('Facturas hechas'), 'Facturas-hechas');
   });
 });
+
+describe('errores de configuración de Gemini', () => {
+  const { esErrorDeConfiguracion } = logica;
+  it('404, 401 y 403 son de configuración, no de la factura', () => {
+    assert.equal(esErrorDeConfiguracion(404, 'models/gemini-2.5-flash is no longer available'), true);
+    assert.equal(esErrorDeConfiguracion(401, ''), true);
+    assert.equal(esErrorDeConfiguracion(403, 'PERMISSION_DENIED'), true);
+  });
+  it('una clave no válida también', () => {
+    assert.equal(esErrorDeConfiguracion(400, 'API key not valid. Please pass a valid API key.'), true);
+  });
+  it('un 400 por la factura no lo es', () => {
+    assert.equal(esErrorDeConfiguracion(400, 'Unable to process input image'), false);
+    assert.equal(esErrorDeConfiguracion(503, ''), false);
+  });
+});

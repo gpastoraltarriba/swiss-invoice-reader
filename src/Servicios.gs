@@ -288,6 +288,16 @@ function procesarUnAdjunto(adj, mensaje, decision, idInterno, ctx, llamadasYaHec
       llamo = true;
       extraccion = interpretarRespuestaGemini(texto);
     } catch (e) {
+      if (e.configuracion) {
+        ctx.resumen.errorConfig = true;
+        var props = PropertiesService.getScriptProperties();
+        var marca = (e.codigo || '') + '|' + Utilities.formatDate(new Date(), zonaHoraria(), 'yyyy-MM-dd HH');
+        if (props.getProperty('AVISO_CONFIG') !== marca) {
+          props.setProperty('AVISO_CONFIG', marca);
+          registrar('ERROR', 'Gemini no acepta la configuración (' + e.codigo + '). No es culpa de la factura: revisa «Modelo de Gemini» en Config o la clave GEMINI_API_KEY. No marco el correo ni añado fila; se leerá en cuanto lo arregles. ' + ocultarSecreto(e.message, ctx.clave));
+        }
+        return { transitorio: true, llamoGemini: true };
+      }
       if (e.cupoAgotado) {
         PropertiesService.getScriptProperties().setProperty('PAUSA_GEMINI', fechaPacificoHoy());
         registrar('AVISO', 'Se ha acabado el cupo diario de Gemini de tu clave. Paro hasta que se renueve (hacia las 09:00 de aquí) para no gastar intentos. Los correos esperan sin etiqueta. Si activas la facturación de Gemini, usa Facturas en orden → Reanudar Gemini ahora.');
@@ -437,6 +447,7 @@ function pedirAGemini(base64, mime, clave, config, pensamiento) {
   var error = new Error(recortar('Gemini respondió ' + ultimoCodigo + (detalle ? '. ' + detalle : '.'), 400));
   error.transitorio = decidirReintento(ultimoCodigo);
   error.cupoAgotado = esCupoDiarioAgotado(ultimoCodigo, ultimoTexto);
+  error.configuracion = esErrorDeConfiguracion(ultimoCodigo, ultimoTexto);
   error.codigo = ultimoCodigo;
   throw error;
 }
