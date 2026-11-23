@@ -1098,15 +1098,12 @@ function menuConectarBexio() {
       props.setProperty('BEXIO_CLAVE', clave);
     }
     var enlace = enlaceAutorizacionBexio(cfg.conectorBexio, id, sha256Hex(clave));
-    registrar('INFO', 'bexio: enlace de autorización preparado para este cliente.');
-    var html = HtmlService.createHtmlOutput(
-      '<div style="font-family:system-ui,sans-serif;font-size:14px;line-height:1.5">' +
-      '<p>Manda este enlace al cliente. Lo abre en su ordenador, entra en bexio con su usuario y acepta. Solo hay que hacerlo una vez.</p>' +
-      '<textarea readonly style="width:100%;height:96px;font-size:12px" onclick="this.select()">' + enlace + '</textarea>' +
-      '<p>Cuando lo haya hecho, pulsa <b>Comprobar archivos en bexio</b> y pon «Enviar a bexio» en SI.</p>' +
-      '<p><a href="' + enlace + '" target="_blank">Abrir el enlace aquí</a> (si el bexio es tuyo o estás con el cliente).</p></div>'
-    ).setWidth(520).setHeight(320);
-    ui.showModalDialog(html, 'Conectar con bexio');
+    // Sin ventanas HTML: así no hace falta un permiso más (script.container.ui) ni volver a autorizar.
+    registrar('INFO', 'bexio: enlace de autorización para este cliente: ' + enlace);
+    avisarUi('Conectar con bexio',
+      'Manda este enlace al cliente. Lo abre en su ordenador, entra en bexio con su usuario y acepta. Solo hay que hacerlo una vez.\n\n' +
+      enlace + '\n\n' +
+      'Para copiarlo, está también en la última línea de la pestaña Registro. Cuando el cliente lo haya hecho, pulsa «Comprobar archivos en bexio».');
     return;
   }
   var r = ui.prompt('Conectar con bexio',
