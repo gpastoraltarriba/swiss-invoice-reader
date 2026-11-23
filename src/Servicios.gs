@@ -44,6 +44,20 @@ function procesarBandejaConLock() {
   }
   clave = String(clave).trim();
 
+  try {
+    asegurarZonaHoraria(obtenerLibro());
+    compactarFacturas(asegurarHojaFacturas(obtenerLibro()));
+  } catch (eCompactar) {
+    registrar('ERROR', 'No pude ordenar las filas de Facturas: ' + eCompactar.message);
+  }
+
+  if (pausaCupoActiva(props.getProperty('PAUSA_GEMINI'), fechaPacificoHoy())) {
+    Logger.log('Cupo diario de Gemini agotado. Espero a que se renueve.');
+    resumen.pendientes = 1;
+    resumen.cupoGemini = true;
+    return resumen;
+  }
+
   var config = leerConfig();
   if (!consultaIncluyeEtiqueta(config.consultaGmail, config.etiquetaProcesadas)) {
     registrar('AVISO', 'La búsqueda de Gmail no excluye la etiqueta «' + config.etiquetaProcesadas + '». Así puedes volver a procesar los mismos correos.');
@@ -100,8 +114,30 @@ function procesarBandejaConLock() {
     resumen: resumen
   };
 
+  // Repaso: respuestas nuevas dentro de hilos que ya tienen la etiqueta de hechas.
+  var deRepaso = {};
+  hilos = Array.prototype.slice.call(hilos);
+  if (consultaIncluyeEtiqueta(config.consultaGmail, config.etiquetaProcesadas)) {
+    try {
+      var vistos = {};
+      for (var v = 0; v < hilos.length; v++) vistos[hilos[v].getId()] = true;
+      var repaso = GmailApp.search('label:' + etiquetaParaBusqueda(config.etiquetaProcesadas) + ' has:attachment newer_than:7d', 0, 30);
+      for (var r = 0; r < repaso.length; r++) {
+        var idHilo = repaso[r].getId();
+        if (vistos[idHilo]) continue;
+        vistos[idHilo] = true;
+        deRepaso[idHilo] = true;
+        hilos.push(repaso[r]);
+      }
+    } catch (eRepaso) {
+      Logger.log('No pude hacer la búsqueda de repaso: ' + eRepaso);
+    }
+  }
+  ctx.mensajesConFila = mensajesConFila(ids);
+
   for (var i = 0; i < hilos.length && llamadas < margen.consumir; i++) {
     ctx.llamadas = llamadas;
+    ctx.repaso = !!deRepaso[hilos[i].getId()];
     var resultado = procesarHilo(hilos[i], ctx);
     llamadas = resultado.llamadas;
     if (resultado.parar) break;
@@ -128,6 +164,21 @@ function procesarBandejaConLock() {
   return resumen;
 }
 
+function mensajesConFila(ids) {
+  var set = {};
+  var claves = Object.keys(ids);
+  for (var i = 0; i < claves.length; i++) set[claves[i].split('|')[0]] = true;
+  return set;
+}
+
+function asegurarZonaHoraria(libro) {
+  if (libro.getSpreadsheetTimeZone() !== 'Europe/Zurich') libro.setSpreadsheetTimeZone('Europe/Zurich');
+}
+
+function fechaPacificoHoy() {
+  return Utilities.formatDate(new Date(), 'America/Los_Angeles', 'yyyy-MM-dd');
+}
+
 function procesarHilo(hilo, ctx) {
   var mensajes = hilo.getMessages();
   var huboErrorPermanente = false;
@@ -136,8 +187,16 @@ function procesarHilo(hilo, ctx) {
   var ignoradasHilo = 0;
   var llamadas = ctx.llamadas;
   var parar = false;
+  var inicio = 0;
 
-  for (var m = 0; m < mensajes.length && !parar; m++) {
+  if (ctx.repaso) {
+    var idsMsg = [];
+    for (var k = 0; k < mensajes.length; k++) idsMsg.push(mensajes[k].getId());
+    inicio = primerMensajeNuevoEnHilo(idsMsg, ctx.mensajesConFila);
+    if (inicio === -1) return { llamadas: llamadas, parar: false };
+  }
+
+  for (var m = inicio; m < mensajes.length && !parar; m++) {
     var mensaje = mensajes[m];
     var adjuntos = adjuntosDe(mensaje);
     for (var a = 0; a < adjuntos.length; a++) {
@@ -173,6 +232,7 @@ function procesarHilo(hilo, ctx) {
         break;
       }
       ctx.ids[idInterno] = true;
+      ctx.mensajesConFila[mensaje.getId()] = true;
       vioFactura = true;
       if (resultado.llamoGemini) llamadas += 1;
       ctx.existentes.push({
@@ -228,6 +288,11 @@ function procesarUnAdjunto(adj, mensaje, decision, idInterno, ctx, llamadasYaHec
       llamo = true;
       extraccion = interpretarRespuestaGemini(texto);
     } catch (e) {
+      if (e.cupoAgotado) {
+        PropertiesService.getScriptProperties().setProperty('PAUSA_GEMINI', fechaPacificoHoy());
+        registrar('AVISO', 'Se ha acabado el cupo diario de Gemini de tu clave. Paro hasta que se renueve (hacia las 09:00 de aquí) para no gastar intentos. Los correos esperan sin etiqueta. Si activas la facturación de Gemini, usa Facturas en orden → Reanudar Gemini ahora.');
+        return { transitorio: true, llamoGemini: true };
+      }
       if (e.transitorio) {
         registrar('AVISO', 'Gemini no está disponible ahora (' + (e.codigo || 'red') + '). Dejo el correo sin la etiqueta de procesadas para reintentarlo. ' + ocultarSecreto(e.message, ctx.clave));
         return { transitorio: true, llamoGemini: true };
@@ -323,12 +388,13 @@ function llamarGemini(base64, mime, clave, config) {
 function pedirAGemini(base64, mime, clave, config, pensamiento) {
   var url = 'https://generativelanguage.googleapis.com/v1beta/models/'
     + encodeURIComponent(config.modeloGemini)
-    + ':generateContent?key=' + encodeURIComponent(clave);
+    + ':generateContent';
   var ajustes = pensamiento == null ? {} : { pensamiento: pensamiento };
   var cuerpo = construirCuerpoGemini(base64, mime, ajustes);
   var opciones = {
     method: 'post',
     contentType: 'application/json',
+    headers: { 'x-goog-api-key': clave },
     payload: JSON.stringify(cuerpo),
     muteHttpExceptions: true
   };
@@ -353,6 +419,7 @@ function pedirAGemini(base64, mime, clave, config, pensamiento) {
     ultimoCodigo = res.getResponseCode();
     ultimoTexto = ocultarSecreto(res.getContentText() || '', clave);
     if (ultimoCodigo === 200) return ultimoTexto;
+    if (esCupoDiarioAgotado(ultimoCodigo, ultimoTexto)) break;
     if (decidirReintento(ultimoCodigo) && i < max) {
       Utilities.sleep(esperaReintentoMs(i, 2000));
       continue;
@@ -369,6 +436,7 @@ function pedirAGemini(base64, mime, clave, config, pensamiento) {
   }
   var error = new Error(recortar('Gemini respondió ' + ultimoCodigo + (detalle ? '. ' + detalle : '.'), 400));
   error.transitorio = decidirReintento(ultimoCodigo);
+  error.cupoAgotado = esCupoDiarioAgotado(ultimoCodigo, ultimoTexto);
   error.codigo = ultimoCodigo;
   throw error;
 }
@@ -561,9 +629,45 @@ function asegurarHojaRegistro(libro) {
   return hoja;
 }
 
+// getLastRow() cuenta las casillas vacías de la columna Revisar como filas usadas.
+// Esto mira solo si hay fecha (A) o id interno (P).
+function filasConDatos(hoja) {
+  var max = hoja.getMaxRows();
+  if (max < 2) return [];
+  var a = hoja.getRange(2, 1, max - 1, 1).getValues();
+  var p = hoja.getRange(2, 16, max - 1, 1).getValues();
+  var filas = [];
+  for (var i = 0; i < a.length; i++) {
+    if ((a[i][0] !== '' && a[i][0] != null) || (p[i][0] !== '' && p[i][0] != null)) filas.push(i + 2);
+  }
+  return filas;
+}
+
+function ultimaFilaConDatos(hoja) {
+  var filas = filasConDatos(hoja);
+  return filas.length ? filas[filas.length - 1] : 1;
+}
+
+// Sube las facturas que quedaron abajo (por el fallo de getLastRow) y quita los huecos.
+function compactarFacturas(hoja) {
+  var filas = filasConDatos(hoja);
+  var movidas = 0;
+  for (var i = 0; i < filas.length; i++) {
+    var destino = i + 2;
+    var origen = filas[i];
+    if (origen === destino) continue;
+    hoja.getRange(origen, 1, 1, 16).moveTo(hoja.getRange(destino, 1));
+    hoja.getRange(origen, 13).insertCheckboxes();
+    pintarFila(hoja, origen, false);
+    movidas++;
+  }
+  if (movidas) registrar('INFO', 'He subido ' + movidas + ' factura(s) que estaban al final de la hoja.');
+  return movidas;
+}
+
 function idsInternos(hoja) {
   var mapa = {};
-  var ultima = hoja.getLastRow();
+  var ultima = ultimaFilaConDatos(hoja);
   if (ultima < 2) return mapa;
   var valores = hoja.getRange(2, 16, ultima - 1, 1).getValues();
   for (var i = 0; i < valores.length; i++) {
@@ -573,7 +677,7 @@ function idsInternos(hoja) {
 }
 
 function filasParaDuplicados(hoja) {
-  var ultima = hoja.getLastRow();
+  var ultima = ultimaFilaConDatos(hoja);
   if (ultima < 2) return [];
   var valores = hoja.getRange(2, 1, ultima - 1, 9).getValues();
   var filas = [];
@@ -588,7 +692,8 @@ function filasParaDuplicados(hoja) {
 }
 
 function anadirFilaFactura(hoja, datos) {
-  var fila = hoja.getLastRow() + 1;
+  var fila = ultimaFilaConDatos(hoja) + 1;
+  if (fila > hoja.getMaxRows()) hoja.insertRowsAfter(hoja.getMaxRows(), 50);
   hoja.getRange(fila, 1, 1, 16).setValues([[
     datos.fechaRecepcion || new Date(),
     datos.remitente || '',

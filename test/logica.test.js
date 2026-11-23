@@ -418,7 +418,7 @@ describe('configuración', () => {
     assert.equal(config.umbralConfianza, defecto.umbralConfianza);
     assert.equal(config.tolerancia, defecto.tolerancia);
     assert.deepEqual(config.tiposPermitidos, defecto.tiposPermitidos);
-    assert.equal(config.modeloGemini, 'gemini-2.5-flash');
+    assert.equal(config.modeloGemini, 'gemini-3.8-flash');
     assert.equal(config.maxPorEjecucion, 5);
     assert.equal(config.maxPorDia, 60);
     assert.equal(config.avisarPorEmail, true);
@@ -448,7 +448,7 @@ describe('configuración', () => {
     assert.equal(config.avisarPorEmail, true);
     assert.equal(config.comprobarMes, false);
     assert.equal(config.maxPorEjecucion, 4);
-    assert.equal(config.modeloGemini, 'gemini-2.5-flash');
+    assert.equal(config.modeloGemini, 'gemini-3.8-flash');
   });
 
   it('la columna Revisar es la M', () => {
@@ -619,5 +619,43 @@ describe('el proyecto no guarda secretos', () => {
     assert.equal(/AIza[0-9A-Za-z_-]{20,}/.test(textos), false);
     assert.equal(textos.includes('GEMINI_API_KEY'), true);
     assert.equal(textos.includes("getProperty('GEMINI_API_KEY')"), true);
+  });
+});
+
+describe('cupo diario de Gemini', () => {
+  const { esCupoDiarioAgotado, pausaCupoActiva } = logica;
+  it('reconoce el 429 de cupo diario', () => {
+    const t = '{"error":{"code":429,"message":"You exceeded your current quota... Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20","details":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}}';
+    assert.equal(esCupoDiarioAgotado(429, t), true);
+  });
+  it('no para por un límite por minuto', () => {
+    assert.equal(esCupoDiarioAgotado(429, 'Quota exceeded quotaId GenerateRequestsPerMinutePerProjectPerModel-FreeTier'), false);
+  });
+  it('no confunde un 429 sin cupo ni otros códigos', () => {
+    assert.equal(esCupoDiarioAgotado(429, 'Resource exhausted, try later'), false);
+    assert.equal(esCupoDiarioAgotado(503, 'quota'), false);
+  });
+  it('la pausa dura solo el mismo día de California', () => {
+    assert.equal(pausaCupoActiva('2026-11-22', '2026-11-22'), true);
+    assert.equal(pausaCupoActiva('2026-11-22', '2026-11-23'), false);
+    assert.equal(pausaCupoActiva(null, '2026-11-23'), false);
+  });
+});
+
+describe('respuestas en hilos ya procesados', () => {
+  const { primerMensajeNuevoEnHilo, etiquetaParaBusqueda } = logica;
+  it('empieza justo después del último mensaje que ya tiene fila', () => {
+    assert.equal(primerMensajeNuevoEnHilo(['a', 'b', 'c'], { a: true }), 1);
+    assert.equal(primerMensajeNuevoEnHilo(['a', 'b', 'c', 'd'], { a: true, c: true }), 3);
+  });
+  it('no hace nada si no hay mensajes nuevos', () => {
+    assert.equal(primerMensajeNuevoEnHilo(['a', 'b'], { a: true, b: true }), -1);
+  });
+  it('no relee hilos sin ninguna fila (por ejemplo, filas borradas)', () => {
+    assert.equal(primerMensajeNuevoEnHilo(['a', 'b'], {}), -1);
+  });
+  it('convierte la etiqueta al formato de búsqueda', () => {
+    assert.equal(etiquetaParaBusqueda('facturas-procesadas'), 'facturas-procesadas');
+    assert.equal(etiquetaParaBusqueda('Facturas hechas'), 'Facturas-hechas');
   });
 });

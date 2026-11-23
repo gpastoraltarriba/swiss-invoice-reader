@@ -48,7 +48,7 @@ function configDefecto() {
     nombreCarpeta: 'Facturas recibidas',
     emailAvisos: '',
     avisarPorEmail: true,
-    modeloGemini: 'gemini-2.5-flash',
+    modeloGemini: 'gemini-3.8-flash',
     maxPorEjecucion: 5,
     maxPorDia: 60,
     pausaEntreLlamadasMs: 4000,
@@ -58,7 +58,7 @@ function configDefecto() {
     comprobarMes: true,
     umbralImagenBytes: 25000,
     maxMb: 7,
-    intentosGemini: 3,
+    intentosGemini: 1,
     pensamiento: 0,
     idCarpeta: '',
     idHoja: ''
@@ -95,7 +95,7 @@ function filasConfigInicial() {
     ['Nombre de la carpeta', 'Facturas recibidas', 'Carpeta de Drive donde se guardan los archivos. Si cambias el nombre, borra también «Id de la carpeta» y vuelve a ejecutar setup.'],
     ['Correo de avisos', '', 'Si lo rellenas, te escribimos cuando una pasada deje facturas para revisar.'],
     ['Avisar por correo', 'SI', 'SI o NO.'],
-    ['Modelo de Gemini', 'gemini-2.5-flash', 'Modelo que lee las facturas. Cámbialo solo si sabes cuál quieres usar.'],
+    ['Modelo de Gemini', 'gemini-3.8-flash', 'Modelo que lee las facturas. Cámbialo solo si sabes cuál quieres usar.'],
     ['Máximo por pasada', 5, 'Cuántas facturas se envían a Gemini como mucho cada 5 minutos. Así no te comes el cupo del plan gratis de golpe.'],
     ['Máximo por día', 60, 'Tope diario de llamadas a Gemini. Las que no quepan se quedan en Gmail y se intentan al día siguiente. Mira tu cupo real en Google AI Studio y baja este número si hace falta.'],
     ['Pausa entre facturas (ms)', 4000, 'Milisegundos de espera entre una factura y la siguiente. 4000 son 4 segundos.'],
@@ -105,7 +105,7 @@ function filasConfigInicial() {
     ['Comprobar el mes', 'SI', 'SI: la fecha de la factura tiene que caer en el mismo mes que la recepción. NO: no se comprueba.'],
     ['Tamaño mínimo de imagen', 25000, 'Una imagen por debajo de estos bytes se ignora (logos y firmas). Los PDF no se ignoran por ser pequeños. 25000 son unos 25 KB.'],
     ['Tamaño máximo (MB)', 7, 'Por encima de este tamaño el archivo se guarda en Drive pero no se envía a Gemini, y la fila queda para revisar. 7 MB es un tamaño seguro para Apps Script y para las fotos que acepta Gemini.'],
-    ['Intentos si Gemini falla', 3, 'Reintentos si Gemini responde 429 o un error 5xx, con esperas cada vez más largas.'],
+    ['Intentos si Gemini falla', 1, 'Llamadas a Gemini por factura en cada pasada si responde 429 o 5xx. Con 1, si falla espera a la pasada siguiente (5 min) y no gasta cupo de más.'],
     ['Pensamiento de Gemini', 0, 'Déjalo en 0 para que la lectura sea rápida y barata. Si un modelo futuro lo rechaza, pon 128.'],
     ['Id de la carpeta', '', 'Lo rellena setup. No lo borres salvo que quieras una carpeta nueva.'],
     ['Id de la hoja', '', 'Lo rellena setup con el id de esta hoja.']
@@ -650,6 +650,40 @@ function decidirReintento(codigo) {
   return codigo === 429 || (codigo >= 500 && codigo <= 599);
 }
 
+// Un 429 de «cupo diario agotado» no se arregla reintentando: cada intento gasta y no sirve.
+// Un 429 por minuto sí se pasa solo. Si el texto no dice nada de minutos, lo tratamos como diario.
+function esCupoDiarioAgotado(codigo, texto) {
+  if (codigo !== 429) return false;
+  var t = String(texto || '');
+  if (!/quota/i.test(t)) return false;
+  if (/per\s*minute|PerMinute/i.test(t) && !/per\s*day|PerDay/i.test(t)) return false;
+  return true;
+}
+
+// El cupo gratis de Gemini se renueva a medianoche de California.
+// Guardamos esa fecha: mientras siga siendo el mismo día allí, no llamamos.
+function pausaCupoActiva(fechaGuardada, fechaPacificoHoy) {
+  return !!fechaGuardada && fechaGuardada === fechaPacificoHoy;
+}
+
+// Gmail pone la etiqueta del hilo a las respuestas nuevas («Re: factura»), así que la búsqueda
+// con -label: no las ve. En la búsqueda de repaso solo miramos los mensajes posteriores al último
+// que ya tiene fila en la hoja. Si ninguno tiene fila (por ejemplo, el usuario las borró),
+// devolvemos -1 y no tocamos el hilo, para no volver a gastar cupo en facturas antiguas.
+function primerMensajeNuevoEnHilo(idsMensajes, conFila) {
+  var ultimo = -1;
+  for (var i = 0; i < idsMensajes.length; i++) {
+    if (conFila[idsMensajes[i]]) ultimo = i;
+  }
+  if (ultimo === -1) return -1;
+  return ultimo + 1 < idsMensajes.length ? ultimo + 1 : -1;
+}
+
+// Pasa una etiqueta de Gmail al formato de búsqueda: label:mi-etiqueta
+function etiquetaParaBusqueda(nombre) {
+  return String(nombre || '').trim().replace(/[\s\/]+/g, '-');
+}
+
 function esperaReintentoMs(intento, base) {
   var b = base || 2000;
   var n = intento < 1 ? 1 : intento;
@@ -970,6 +1004,10 @@ function asuntoAviso(cantidad) {
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
+    esCupoDiarioAgotado: esCupoDiarioAgotado,
+    pausaCupoActiva: pausaCupoActiva,
+    primerMensajeNuevoEnHilo: primerMensajeNuevoEnHilo,
+    etiquetaParaBusqueda: etiquetaParaBusqueda,
     configDefecto: configDefecto,
     columnasFacturas: columnasFacturas,
     filasConfigInicial: filasConfigInicial,

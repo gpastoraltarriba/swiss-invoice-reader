@@ -12,6 +12,7 @@ function onOpen() {
     .createMenu('Facturas en orden')
     .addItem('Procesar ahora', 'procesarAhora')
     .addItem('Revisar configuración', 'revisarConfiguracion')
+    .addItem('Reanudar Gemini ahora', 'reanudarGemini')
     .addSeparator()
     .addItem('Instalar activador (cada 5 min)', 'instalarActivador')
     .addItem('Quitar activador', 'quitarActivador')
@@ -38,6 +39,7 @@ function setup() {
     return;
   }
   PropertiesService.getScriptProperties().setProperty('ID_HOJA', libro.getId());
+  asegurarZonaHoraria(libro);
   asegurarHojaFacturas(libro);
   asegurarHojaConfig(libro);
   asegurarHojaRegistro(libro);
@@ -84,8 +86,13 @@ function setup() {
 }
 
 function procesarAhora() {
+  var libro = libroActivo();
+  if (libro) libro.toast('Mirando el correo…', 'Facturas en orden', 30);
   var resumen = procesarBandeja();
-  avisarUi('Procesar ahora', textoResumen(resumen));
+  var texto = textoResumen(resumen);
+  Logger.log('Procesar ahora — ' + texto);
+  // Aviso que se cierra solo: un alert dejaba la ejecución abierta hasta pulsar Aceptar.
+  if (libro) libro.toast(texto + '\nEl detalle está en la pestaña Registro.', 'Procesar ahora', 20);
 }
 
 function revisarConfiguracion() {
@@ -136,6 +143,15 @@ function revisarConfiguracion() {
   avisarUi('Configuración', lineas.join('\n'));
 }
 
+function reanudarGemini() {
+  var props = PropertiesService.getScriptProperties();
+  var habia = !!props.getProperty('PAUSA_GEMINI');
+  props.deleteProperty('PAUSA_GEMINI');
+  avisarUi('Gemini', habia
+    ? 'Listo. En la próxima pasada vuelvo a llamar a Gemini. Si el cupo sigue agotado, me pararé otra vez hasta mañana.'
+    : 'No estaba en pausa. No he cambiado nada.');
+}
+
 function instalarActivador() {
   quitarActivadorSilencioso();
   ScriptApp.newTrigger('procesarBandeja').timeBased().everyMinutes(5).create();
@@ -180,6 +196,7 @@ function textoResumen(resumen) {
   if (!resumen) return 'No hay resultado.';
   if (resumen.ocupado) return 'Otra pasada estaba en curso. No he hecho nada. Espera un minuto y vuelve a intentarlo.';
   if (resumen.sinClave) return 'Falta GEMINI_API_KEY en las propiedades del script. Sin esa clave no puedo leer facturas.';
+  if (resumen.cupoGemini) return 'Se ha acabado el cupo diario de Gemini. Las facturas pendientes se leerán solas cuando se renueve (hacia las 09:00). No hace falta pulsar nada.';
   var lineas = [
     'Facturas nuevas: ' + resumen.nuevas,
     'Para revisar: ' + resumen.paraRevisar,
