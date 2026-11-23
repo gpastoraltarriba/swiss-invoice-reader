@@ -30,3 +30,23 @@ describe('bexio', () => {
     assert.equal(L.parsearConfigPlana([['Enviar a bexio', 'SI']]).enviarABexio, true);
   });
 });
+
+describe('conector bexio (hojas)', () => {
+  it('reconoce la URL del conector', () => {
+    assert.equal(L.urlConectorValida('https://script.google.com/macros/s/AKfycbx_ABC-123/exec'), true);
+    assert.equal(L.urlConectorValida('https://script.google.com/macros/s/AKfy/dev'), false);
+    assert.equal(L.urlConectorValida('http://evil.example/exec'), false);
+  });
+  it('arma el enlace de autorización', () => {
+    assert.equal(L.enlaceAutorizacionBexio('https://script.google.com/macros/s/X/exec', 'a1', 'h2'),
+      'https://script.google.com/macros/s/X/exec?accion=autorizar&cliente=a1&h=h2');
+  });
+  it('explica los errores del conector', () => {
+    assert.ok(L.mensajeErrorConector('no_conectado').includes('no ha autorizado'));
+    assert.ok(L.mensajeErrorConector('bexio_401', '').includes('401'));
+  });
+  it('el cliente nuevo no hereda la conexión del anterior', () => {
+    assert.ok(L.propiedadesDeCliente().includes('BEXIO_CLIENTE'));
+    assert.ok(L.propiedadesDeCliente().includes('BEXIO_CLAVE'));
+  });
+});

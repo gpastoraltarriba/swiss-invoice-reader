@@ -51,6 +51,7 @@ function configDefecto() {
     correoGestor: '',
     resumenMensual: true,
     enviarABexio: false,
+    conectorBexio: '',
     modeloGemini: 'gemini-3.8-flash',
     maxPorEjecucion: 5,
     maxPorDia: 60,
@@ -99,6 +100,7 @@ function filasConfigInicial() {
     ['Correo de avisos', '', 'Si lo rellenas, te escribimos cuando una pasada deje facturas para revisar.'],
     ['Avisar por correo', 'SI', 'SI o NO.'],
     ['Correo del gestor', '', 'Email del gestor o asesor. Recibe el resumen mensual junto con el «Correo de avisos». Varios, separados por comas.'],
+    ['Conector bexio', '', 'Dirección del Conector bexio de Facturas en orden (termina en /exec). Es la misma para todos los clientes. Vacío = se usa un token personal de bexio.'],
     ['Enviar a bexio', 'NO', 'SI: cada factura nueva se sube también a la bandeja de entrada de bexio. Antes conecta bexio desde el menú Facturas en orden.'],
     ['Enviar resumen mensual', 'SI', 'SI: el día 1 de cada mes, a las 7:00, se envía el resumen del mes anterior con un CSV. NO: no se envía.'],
     ['Modelo de Gemini', 'gemini-3.8-flash', 'Modelo que lee las facturas. Cámbialo solo si sabes cuál quieres usar.'],
@@ -625,6 +627,7 @@ function parsearConfigPlana(filas) {
     correoGestor: alguna(['CORREO DEL GESTOR']) == null ? '' : String(alguna(['CORREO DEL GESTOR'])).trim(),
     resumenMensual: esSi(alguna(['ENVIAR RESUMEN MENSUAL']), defecto.resumenMensual),
     enviarABexio: esSi(alguna(['ENVIAR A BEXIO']), defecto.enviarABexio),
+    conectorBexio: alguna(['CONECTOR BEXIO']) == null ? '' : String(alguna(['CONECTOR BEXIO'])).trim(),
     modeloGemini: textoClave(['MODELO DE GEMINI'], defecto.modeloGemini),
     maxPorEjecucion: Math.round(numeroEnRangoO(alguna(['MÁXIMO POR PASADA', 'MAXIMO POR PASADA']), defecto.maxPorEjecucion, 1, 50)),
     maxPorDia: Math.round(numeroEnRangoO(alguna(['MÁXIMO POR DÍA', 'MAXIMO POR DIA']), defecto.maxPorDia, 1, 5000)),
@@ -1310,11 +1313,31 @@ function validarClienteNuevo(datos) {
 // Propiedades del script que son de un cliente concreto y no deben pasar a otro.
 // GEMINI_API_KEY se queda: es la clave del servicio, la misma para todos.
 function propiedadesDeCliente() {
-  return ['BEXIO_TOKEN', 'ID_HOJA', 'PAUSA_GEMINI', 'CUPOS_DIA', 'CUPOS_AVISADO', 'AVISO_CONFIG', 'ACTIVADOR_RESUMEN'];
+  return ['BEXIO_TOKEN', 'BEXIO_CLIENTE', 'BEXIO_CLAVE', 'ID_HOJA', 'PAUSA_GEMINI', 'CUPOS_DIA', 'CUPOS_AVISADO', 'AVISO_CONFIG', 'ACTIVADOR_RESUMEN'];
+}
+
+
+function urlConectorValida(url) {
+  return /^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(String(url || '').trim());
+}
+
+function enlaceAutorizacionBexio(urlConector, idCliente, hashClave) {
+  return String(urlConector).trim() + '?accion=autorizar&cliente=' + encodeURIComponent(idCliente) + '&h=' + encodeURIComponent(hashClave);
+}
+
+function mensajeErrorConector(error, detalle) {
+  var e = String(error || '');
+  if (e === 'no_conectado') return 'El cliente aún no ha autorizado bexio. Manda otra vez el enlace de Conectar con bexio.';
+  if (e === 'autorizacion_caducada') return 'La autorización de bexio ya no vale (revocada o más de un año sin usarse). El cliente tiene que volver a autorizar.';
+  if (e.indexOf('bexio_') === 0) return mensajeErrorBexio(Number(e.slice(6)), detalle || '');
+  return 'El conector de bexio respondió: ' + (e || 'error desconocido') + '.';
 }
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
+    urlConectorValida: urlConectorValida,
+    enlaceAutorizacionBexio: enlaceAutorizacionBexio,
+    mensajeErrorConector: mensajeErrorConector,
     nombreCarpetaCliente: nombreCarpetaCliente,
     listaCorreos: listaCorreos,
     validarClienteNuevo: validarClienteNuevo,

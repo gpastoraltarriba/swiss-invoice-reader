@@ -988,7 +988,52 @@ function tokenBexio() {
   return t && String(t).trim() ? String(t).trim() : '';
 }
 
+function sha256Hex(texto) {
+  return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(texto), Utilities.Charset.UTF_8)
+    .map(function (b) { return ('0' + (b & 0xff).toString(16)).slice(-2); }).join('');
+}
+
+// «conector» si hay URL del conector y este cliente tiene id; «token» con token personal; '' si nada.
+function modoBexio(config) {
+  var cfg = config || leerConfig();
+  if (cfg.conectorBexio) return PropertiesService.getScriptProperties().getProperty('BEXIO_CLIENTE') ? 'conector' : '';
+  return tokenBexio() ? 'token' : '';
+}
+
+function llamarConector(config, cuerpo) {
+  var props = PropertiesService.getScriptProperties();
+  cuerpo.cliente = props.getProperty('BEXIO_CLIENTE');
+  cuerpo.clave = props.getProperty('BEXIO_CLAVE');
+  var res = UrlFetchApp.fetch(config.conectorBexio, {
+    method: 'post',
+    contentType: 'application/json',
+    payload: JSON.stringify(cuerpo),
+    muteHttpExceptions: true
+  });
+  var texto = res.getContentText() || '';
+  var datos;
+  try {
+    datos = JSON.parse(texto);
+  } catch (e) {
+    throw new Error('El conector de bexio no respondió bien (' + res.getResponseCode() + '). Revisa la dirección en Config.');
+  }
+  if (!datos.ok) throw new Error(mensajeErrorConector(datos.error, datos.detalle));
+  return datos;
+}
+
 function subirABexio(blob) {
+  var config = leerConfig();
+  if (config.conectorBexio) {
+    if (!PropertiesService.getScriptProperties().getProperty('BEXIO_CLIENTE')) {
+      throw new Error('Este cliente aún no está conectado. Usa Facturas en orden → Conectar con bexio.');
+    }
+    return llamarConector(config, {
+      accion: 'subir',
+      nombre: blob.getName(),
+      mime: blob.getContentType(),
+      base64: Utilities.base64Encode(blob.getBytes())
+    }).id || '';
+  }
   var token = tokenBexio();
   if (!token) throw new Error('Falta el token de bexio. Usa Facturas en orden → Conectar con bexio.');
   var res = UrlFetchApp.fetch(BEXIO_API + '/3.0/files', {
@@ -1021,8 +1066,8 @@ function subirArchivoDriveABexio(archivo) {
 // Lo llama procesarUnAdjunto tras guardar la factura en Drive.
 function enviarFacturaABexioSiToca(archivo, config, detalle) {
   if (!config.enviarABexio || !archivo) return;
-  if (!tokenBexio()) {
-    registrar('AVISO', 'bexio: «Enviar a bexio» está en SI pero falta el token. Usa Facturas en orden → Conectar con bexio.');
+  if (!modoBexio(config)) {
+    registrar('AVISO', 'bexio: «Enviar a bexio» está en SI pero bexio no está conectado. Usa Facturas en orden → Conectar con bexio.');
     return;
   }
   try {
@@ -1035,6 +1080,35 @@ function enviarFacturaABexioSiToca(archivo, config, detalle) {
 
 function menuConectarBexio() {
   var ui = SpreadsheetApp.getUi();
+  var libroC = obtenerLibro();
+  asegurarHojaConfig(libroC);
+  var cfg = leerConfig();
+  if (cfg.conectorBexio) {
+    if (!urlConectorValida(cfg.conectorBexio)) {
+      avisarUi('bexio', '«Conector bexio» en Config no parece una dirección válida. Tiene que ser https://script.google.com/macros/s/…/exec');
+      return;
+    }
+    var props = PropertiesService.getScriptProperties();
+    var id = props.getProperty('BEXIO_CLIENTE');
+    var clave = props.getProperty('BEXIO_CLAVE');
+    if (!id || !clave) {
+      id = Utilities.getUuid().replace(/-/g, '');
+      clave = Utilities.getUuid() + Utilities.getUuid();
+      props.setProperty('BEXIO_CLIENTE', id);
+      props.setProperty('BEXIO_CLAVE', clave);
+    }
+    var enlace = enlaceAutorizacionBexio(cfg.conectorBexio, id, sha256Hex(clave));
+    registrar('INFO', 'bexio: enlace de autorización preparado para este cliente.');
+    var html = HtmlService.createHtmlOutput(
+      '<div style="font-family:system-ui,sans-serif;font-size:14px;line-height:1.5">' +
+      '<p>Manda este enlace al cliente. Lo abre en su ordenador, entra en bexio con su usuario y acepta. Solo hay que hacerlo una vez.</p>' +
+      '<textarea readonly style="width:100%;height:96px;font-size:12px" onclick="this.select()">' + enlace + '</textarea>' +
+      '<p>Cuando lo haya hecho, pulsa <b>Comprobar archivos en bexio</b> y pon «Enviar a bexio» en SI.</p>' +
+      '<p><a href="' + enlace + '" target="_blank">Abrir el enlace aquí</a> (si el bexio es tuyo o estás con el cliente).</p></div>'
+    ).setWidth(520).setHeight(320);
+    ui.showModalDialog(html, 'Conectar con bexio');
+    return;
+  }
   var r = ui.prompt('Conectar con bexio',
     'Pega aquí tu token de bexio (developer.bexio.com → Personal Access Tokens). Se guarda en las propiedades del script, no en la hoja. Déjalo vacío y pulsa Aceptar para borrar el token guardado.',
     ui.ButtonSet.OK_CANCEL);
@@ -1068,7 +1142,7 @@ function menuConectarBexio() {
 
 function menuEnviarMesABexio() {
   var ui = SpreadsheetApp.getUi();
-  if (!tokenBexio()) {
+  if (!modoBexio()) {
     avisarUi('bexio', 'Primero conecta bexio: Facturas en orden → Conectar con bexio.');
     return;
   }
@@ -1102,6 +1176,23 @@ function menuEnviarMesABexio() {
 
 // Diagnóstico: lista los últimos archivos de bexio (también los archivados) con su estado.
 function menuComprobarBexio() {
+  var cfgC = leerConfig();
+  if (cfgC.conectorBexio) {
+    if (!PropertiesService.getScriptProperties().getProperty('BEXIO_CLIENTE')) {
+      avisarUi('bexio', 'Este cliente aún no tiene enlace. Usa Facturas en orden → Conectar con bexio.');
+      return;
+    }
+    try {
+      var est = llamarConector(cfgC, { accion: 'estado' });
+      var desde = est.desde ? Utilities.formatDate(new Date(est.desde), zonaHoraria(), 'dd/MM/yyyy HH:mm') : '';
+      var txt = est.conectado ? 'bexio conectado a través del conector' + (desde ? ' desde el ' + desde : '') + '.' : 'Todavía no conectado.';
+      registrar('INFO', 'bexio: ' + txt);
+      avisarUi('bexio', txt + (cfgC.enviarABexio ? '' : '\nPon «Enviar a bexio» en SI para que se suban las facturas nuevas.'));
+    } catch (e) {
+      avisarUi('bexio', e.message);
+    }
+    return;
+  }
   var token = tokenBexio();
   if (!token) {
     avisarUi('bexio', 'Primero conecta bexio: Facturas en orden → Conectar con bexio.');
