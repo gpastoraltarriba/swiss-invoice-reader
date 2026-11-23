@@ -13,6 +13,7 @@ function onOpen() {
     .addItem('Procesar ahora', 'procesarAhora')
     .addItem('Revisar configuración', 'revisarConfiguracion')
     .addItem('Preparar para un cliente nuevo…', 'prepararClienteNuevo')
+    .addItem('Vaciar y dejar como plantilla…', 'vaciarComoPlantilla')
     .addItem('Reanudar Gemini ahora', 'reanudarGemini')
     .addItem('Enviar resumen de un mes…', 'menuEnviarResumen')
     .addSeparator()
@@ -284,27 +285,9 @@ function prepararClienteNuevo() {
     '¿Empiezo ya a leer el correo de esta cuenta cada 5 minutos?\n\nSí: el cliente ya puede mandar facturas.\nNo: lo dejo todo preparado y lo activas luego con «Instalar activador».',
     ui.ButtonSet.YES_NO) === ui.Button.YES;
 
-  // 1. Restos del cliente anterior.
+  // 1 y 2. Sin restos del cliente anterior; Facturas y Registro vacías.
   var props = PropertiesService.getScriptProperties();
-  propiedadesDeCliente().forEach(function (p) { props.deleteProperty(p); });
-  quitarActivadorSilencioso();
-  ScriptApp.getProjectTriggers().forEach(function (t) {
-    if (t.getHandlerFunction() === 'resumenMensualAutomatico') ScriptApp.deleteTrigger(t);
-  });
-
-  // 2. Pestañas: Facturas y Registro vacías, Config con los datos del cliente.
-  asegurarZonaHoraria(libro);
-  var hoja = asegurarHojaFacturas(libro);
-  var ultima = ultimaFilaConDatos(hoja);
-  if (ultima >= 2) {
-    var rango = hoja.getRange(2, 1, ultima - 1, 16);
-    rango.clearContent();
-    rango.setBackground(COLOR_NORMAL);
-    hoja.getRange(2, 13, ultima - 1, 1).insertCheckboxes();
-  }
-  var registro = asegurarHojaRegistro(libro);
-  if (registro.getLastRow() > 1) registro.getRange(2, 1, registro.getLastRow() - 1, 3).clearContent();
-  asegurarHojaConfig(libro);
+  vaciarDatosDeCliente(libro);
 
   var nombreCarpeta = nombreCarpetaCliente(negocio);
   ponerValorConfig(libro, 'Nombre de la carpeta', nombreCarpeta, false);
@@ -341,4 +324,65 @@ function prepararClienteNuevo() {
     clave && String(clave).trim() ? 'La clave de Gemini está guardada.' : 'Falta la clave de Gemini: editor → Propiedades del script → GEMINI_API_KEY.',
     'bexio: cuando el cliente lo quiera, Conectar con bexio y pon «Enviar a bexio» en SI.'
   ].filter(function (x) { return x; }).join('\n'));
+}
+
+// Quita todo lo que es de un cliente: propiedades, activadores, facturas y registro.
+// No toca la clave de Gemini ni los archivos de Drive.
+function vaciarDatosDeCliente(libro) {
+  var props = PropertiesService.getScriptProperties();
+  propiedadesDeCliente().forEach(function (p) { props.deleteProperty(p); });
+  quitarActivadorSilencioso();
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === 'resumenMensualAutomatico') ScriptApp.deleteTrigger(t);
+  });
+  asegurarZonaHoraria(libro);
+  var hoja = asegurarHojaFacturas(libro);
+  var ultima = ultimaFilaConDatos(hoja);
+  if (ultima >= 2) {
+    var rango = hoja.getRange(2, 1, ultima - 1, 16);
+    rango.clearContent();
+    rango.setBackground(COLOR_NORMAL);
+    hoja.getRange(2, 13, ultima - 1, 1).insertCheckboxes();
+  }
+  var registro = asegurarHojaRegistro(libro);
+  if (registro.getLastRow() > 1) registro.getRange(2, 1, registro.getLastRow() - 1, 3).clearContent();
+  asegurarHojaConfig(libro);
+  return ultima >= 2 ? ultima - 1 : 0;
+}
+
+// Deja una copia limpia para copiar de ella con cada cliente nuevo.
+function vaciarComoPlantilla() {
+  var ui = SpreadsheetApp.getUi();
+  var libro = libroActivo();
+  if (!libro) return;
+  var hoja = asegurarHojaFacturas(libro);
+  var filas = Math.max(0, ultimaFilaConDatos(hoja) - 1);
+  var r = ui.alert('Dejar como plantilla',
+    'Esto vacía ESTA hoja para usarla de plantilla:\n' +
+    '- borra ' + filas + ' facturas de la pestaña Facturas y todo el Registro;\n' +
+    '- para la lectura del correo y el resumen mensual;\n' +
+    '- quita el token de bexio y los correos de Config;\n' +
+    '- la renombra «Plantilla — Facturas en orden».\n\n' +
+    'Los archivos de Drive no se borran. Hazlo en una COPIA, no en la hoja que estás usando con un cliente.\n\n¿Seguimos?',
+    ui.ButtonSet.YES_NO);
+  if (r !== ui.Button.YES) return;
+
+  var borradas = vaciarDatosDeCliente(libro);
+  ponerValorConfig(libro, 'Correo de avisos', '', false);
+  ponerValorConfig(libro, 'Correo del gestor', '', false);
+  ponerValorConfig(libro, 'Nombre de la carpeta', configDefecto().nombreCarpeta, false);
+  ponerValorConfig(libro, 'Id de la carpeta', '', false);
+  ponerValorConfig(libro, 'Id de la hoja', '', false);
+  ponerValorConfig(libro, 'Enviar a bexio', 'NO', false);
+  libro.rename('Plantilla — Facturas en orden');
+
+  var clave = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
+  avisarUi('Plantilla', [
+    'Lista: «' + libro.getName() + '». He borrado ' + borradas + ' facturas y el registro.',
+    'No lee el correo ni envía nada hasta que la copies y uses «Preparar para un cliente nuevo…».',
+    clave && String(clave).trim()
+      ? 'La clave de Gemini sigue guardada en esta plantilla.'
+      : 'Esta plantilla no tiene la clave de Gemini: cada copia la necesitará.',
+    'Para cada cliente: Archivo → Hacer una copia de esta plantilla.'
+  ].join('\n'));
 }
