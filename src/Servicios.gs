@@ -45,6 +45,12 @@ function procesarBandejaConLock() {
   clave = String(clave).trim();
 
   try {
+    if (!props.getProperty('ACTIVADOR_RESUMEN')) asegurarActivadorResumen();
+  } catch (eActivador) {
+    Logger.log('No pude instalar el activador del resumen: ' + eActivador);
+  }
+
+  try {
     asegurarZonaHoraria(obtenerLibro());
     compactarFacturas(asegurarHojaFacturas(obtenerLibro()));
   } catch (eCompactar) {
@@ -848,4 +854,122 @@ function zonaHoraria() {
 
 function correoValido(email) {
   return /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(String(email || '').trim());
+}
+
+// ---------------------------------------------------------------------------
+// Resumen mensual: lee la hoja, guarda un CSV en la carpeta del mes y lo manda
+// por correo al cliente («Correo de avisos») y a su gestor («Correo del gestor»).
+
+function leerFilasParaResumen(hoja) {
+  var ultima = ultimaFilaConDatos(hoja);
+  if (ultima < 2) return [];
+  var rango = hoja.getRange(2, 1, ultima - 1, 16);
+  var v = rango.getValues();
+  var ricos = hoja.getRange(2, 12, ultima - 1, 1).getRichTextValues();
+  var filas = [];
+  for (var i = 0; i < v.length; i++) {
+    var r = v[i];
+    if ((r[0] === '' || r[0] == null) && (r[15] === '' || r[15] == null)) continue;
+    var url = '';
+    try {
+      url = ricos[i][0] ? ricos[i][0].getLinkUrl() || '' : '';
+    } catch (e) {
+      url = '';
+    }
+    filas.push({
+      fechaRecepcion: r[0],
+      proveedor: r[2],
+      fecha: r[3],
+      numero: r[4],
+      neto: typeof r[5] === 'number' ? r[5] : null,
+      textoTipoMwst: r[6],
+      mwst: typeof r[7] === 'number' ? r[7] : null,
+      total: typeof r[8] === 'number' ? r[8] : null,
+      moneda: r[9],
+      url: url,
+      revisar: valorRevisar(r[12]),
+      motivo: r[13]
+    });
+  }
+  return filas;
+}
+
+function destinatariosResumen(config) {
+  var lista = [];
+  var candidatos = [config.emailAvisos, config.correoGestor];
+  for (var i = 0; i < candidatos.length; i++) {
+    var partes = String(candidatos[i] || '').split(/[,;\s]+/);
+    for (var j = 0; j < partes.length; j++) {
+      var c = partes[j].trim();
+      if (c && correoValido(c) && lista.indexOf(c.toLowerCase()) === -1) lista.push(c.toLowerCase());
+    }
+  }
+  return lista;
+}
+
+// Devuelve { resumen, destinatarios, enviado, urlCsv }.
+function enviarResumenMensual(clave) {
+  var libro = obtenerLibro();
+  asegurarHojaConfig(libro);
+  var config = leerConfig();
+  var hoja = asegurarHojaFacturas(libro);
+  var resumen = construirResumenMes(leerFilasParaResumen(hoja), clave);
+
+  var urlCsv = '';
+  var urlCarpeta = '';
+  var blob = Utilities.newBlob(csvResumen(resumen), 'text/csv', 'Resumen ' + clave + '.csv');
+  try {
+    var carpetaMes = obtenerSubcarpeta(asegurarCarpetaRaiz(config, { forzarNueva: false }), clave);
+    urlCarpeta = carpetaMes.getUrl();
+    var existentes = carpetaMes.getFilesByName(blob.getName());
+    while (existentes.hasNext()) existentes.next().setTrashed(true);
+    urlCsv = carpetaMes.createFile(blob).getUrl();
+  } catch (eDrive) {
+    registrar('ERROR', 'Resumen ' + clave + ': no pude guardar el CSV en Drive: ' + eDrive.message);
+  }
+
+  var destinatarios = destinatariosResumen(config);
+  var enviado = false;
+  if (destinatarios.length) {
+    try {
+      MailApp.sendEmail({
+        to: destinatarios.join(','),
+        subject: asuntoResumen(resumen),
+        body: textoCorreoResumen(resumen, { carpeta: urlCarpeta, hoja: libro.getUrl() }),
+        attachments: [blob],
+        name: 'Facturas en orden'
+      });
+      enviado = true;
+    } catch (eCorreo) {
+      registrar('ERROR', 'Resumen ' + clave + ': no pude enviar el correo: ' + eCorreo.message);
+    }
+  }
+  registrar(enviado ? 'OK' : 'AVISO', 'Resumen de ' + resumen.nombre + ': ' + resumen.facturas + ' facturas, ' +
+    resumen.paraRevisar.length + ' para revisar. ' +
+    (enviado ? 'Enviado a ' + destinatarios.join(', ') + '.' : 'No enviado: rellena «Correo de avisos» o «Correo del gestor» en Config.') +
+    (urlCsv ? ' CSV en la carpeta ' + clave + '.' : ''));
+  return { resumen: resumen, destinatarios: destinatarios, enviado: enviado, urlCsv: urlCsv };
+}
+
+// Lo lanza el activador el día 1 de cada mes.
+function resumenMensualAutomatico() {
+  var config = leerConfig();
+  if (!config.resumenMensual) {
+    Logger.log('Resumen mensual desactivado en Config.');
+    return;
+  }
+  enviarResumenMensual(mesAnterior(new Date()));
+}
+
+function asegurarActivadorResumen() {
+  var triggers = ScriptApp.getProjectTriggers();
+  var hay = 0;
+  for (var i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'resumenMensualAutomatico') {
+      hay++;
+      if (hay > 1) ScriptApp.deleteTrigger(triggers[i]);
+    }
+  }
+  if (!hay) ScriptApp.newTrigger('resumenMensualAutomatico').timeBased().onMonthDay(1).atHour(7).create();
+  PropertiesService.getScriptProperties().setProperty('ACTIVADOR_RESUMEN', '1');
 }

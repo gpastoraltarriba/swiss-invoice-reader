@@ -13,6 +13,7 @@ function onOpen() {
     .addItem('Procesar ahora', 'procesarAhora')
     .addItem('Revisar configuración', 'revisarConfiguracion')
     .addItem('Reanudar Gemini ahora', 'reanudarGemini')
+    .addItem('Enviar resumen de un mes…', 'menuEnviarResumen')
     .addSeparator()
     .addItem('Instalar activador (cada 5 min)', 'instalarActivador')
     .addItem('Quitar activador', 'quitarActivador')
@@ -62,6 +63,7 @@ function setup() {
   asegurarEtiqueta(config.etiquetaError);
   quitarActivadorSilencioso();
   ScriptApp.newTrigger('procesarBandeja').timeBased().everyMinutes(5).create();
+  asegurarActivadorResumen();
 
   var clave = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
   var lineas = [
@@ -141,6 +143,23 @@ function revisarConfiguracion() {
     'Activador cada 5 min: ' + (activo ? 'instalado' : 'no instalado')
   ];
   avisarUi('Configuración', lineas.join('\n'));
+}
+
+function menuEnviarResumen() {
+  var ui = SpreadsheetApp.getUi();
+  var propuesta = mesAnterior(new Date());
+  var r = ui.prompt('Resumen mensual', 'Mes del resumen (AAAA-MM). Vacío = ' + propuesta + '.', ui.ButtonSet.OK_CANCEL);
+  if (r.getSelectedButton() !== ui.Button.OK) return;
+  var clave = String(r.getResponseText() || '').trim() || propuesta;
+  if (!claveMesValida(clave)) {
+    avisarUi('Resumen mensual', '«' + clave + '» no es un mes válido. Escríbelo así: 2026-11.');
+    return;
+  }
+  var res = enviarResumenMensual(clave);
+  var texto = 'Resumen de ' + res.resumen.nombre + ': ' + res.resumen.facturas + ' facturas, ' + res.resumen.paraRevisar.length + ' para revisar.\n';
+  texto += res.enviado ? 'Enviado a ' + res.destinatarios.join(', ') + '.' : 'No lo he enviado: rellena «Correo de avisos» o «Correo del gestor» en Config.';
+  if (res.urlCsv) texto += '\nEl CSV está en la carpeta ' + clave + ' de Drive.';
+  avisarUi('Resumen mensual', texto);
 }
 
 function reanudarGemini() {

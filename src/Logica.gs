@@ -48,6 +48,8 @@ function configDefecto() {
     nombreCarpeta: 'Facturas recibidas',
     emailAvisos: '',
     avisarPorEmail: true,
+    correoGestor: '',
+    resumenMensual: true,
     modeloGemini: 'gemini-3.8-flash',
     maxPorEjecucion: 5,
     maxPorDia: 60,
@@ -95,6 +97,8 @@ function filasConfigInicial() {
     ['Nombre de la carpeta', 'Facturas recibidas', 'Carpeta de Drive donde se guardan los archivos. Si cambias el nombre, borra también «Id de la carpeta» y vuelve a ejecutar setup.'],
     ['Correo de avisos', '', 'Si lo rellenas, te escribimos cuando una pasada deje facturas para revisar.'],
     ['Avisar por correo', 'SI', 'SI o NO.'],
+    ['Correo del gestor', '', 'Email del gestor o asesor. Recibe el resumen mensual junto con el «Correo de avisos». Varios, separados por comas.'],
+    ['Enviar resumen mensual', 'SI', 'SI: el día 1 de cada mes, a las 7:00, se envía el resumen del mes anterior con un CSV. NO: no se envía.'],
     ['Modelo de Gemini', 'gemini-3.8-flash', 'Modelo que lee las facturas. Cámbialo solo si sabes cuál quieres usar.'],
     ['Máximo por pasada', 5, 'Cuántas facturas se envían a Gemini como mucho cada 5 minutos. Así no te comes el cupo del plan gratis de golpe.'],
     ['Máximo por día', 60, 'Tope diario de llamadas a Gemini. Las que no quepan se quedan en Gmail y se intentan al día siguiente. Mira tu cupo real en Google AI Studio y baja este número si hace falta.'],
@@ -616,6 +620,8 @@ function parsearConfigPlana(filas) {
     nombreCarpeta: textoClave(['NOMBRE DE LA CARPETA'], defecto.nombreCarpeta),
     emailAvisos: alguna(['CORREO DE AVISOS']) == null ? '' : String(alguna(['CORREO DE AVISOS'])).trim(),
     avisarPorEmail: esSi(alguna(['AVISAR POR CORREO']), defecto.avisarPorEmail),
+    correoGestor: alguna(['CORREO DEL GESTOR']) == null ? '' : String(alguna(['CORREO DEL GESTOR'])).trim(),
+    resumenMensual: esSi(alguna(['ENVIAR RESUMEN MENSUAL']), defecto.resumenMensual),
     modeloGemini: textoClave(['MODELO DE GEMINI'], defecto.modeloGemini),
     maxPorEjecucion: Math.round(numeroEnRangoO(alguna(['MÁXIMO POR PASADA', 'MAXIMO POR PASADA']), defecto.maxPorEjecucion, 1, 50)),
     maxPorDia: Math.round(numeroEnRangoO(alguna(['MÁXIMO POR DÍA', 'MAXIMO POR DIA']), defecto.maxPorDia, 1, 5000)),
@@ -1009,8 +1015,238 @@ function asuntoAviso(cantidad) {
   return 'Facturas para revisar (' + cantidad + ')';
 }
 
+// ---------------------------------------------------------------------------
+// Resumen mensual: qué entra en el mes, totales, desglose de MWST y el CSV.
+// Todo aquí es puro (sin Google) para poder probarlo con node --test.
+
+function claveMesValida(clave) {
+  return /^\d{4}-(0[1-9]|1[0-2])$/.test(String(clave || '').trim());
+}
+
+function mesAnterior(fecha) {
+  var d = fecha instanceof Date ? fecha : new Date();
+  var previo = new Date(d.getFullYear(), d.getMonth() - 1, 1, 12, 0, 0);
+  return previo.getFullYear() + '-' + dosDigitos(previo.getMonth() + 1);
+}
+
+function nombreMes(clave) {
+  if (!claveMesValida(clave)) return String(clave || '');
+  var partes = String(clave).split('-');
+  return MESES_ES[Number(partes[1]) - 1] + ' de ' + partes[0];
+}
+
+// «8,1 % (neto 500,00, MWST 40,50); 2,6 % (neto 10,00, MWST 0,26)» → líneas.
+// Si la fila solo dice «8,1 %», el neto y el MWST de la fila van a ese tipo.
+function desglosarTipoMwst(texto, neto, mwst) {
+  var s = String(texto || '').trim();
+  if (!s) return [];
+  var trozos = s.split(';');
+  var lineas = [];
+  for (var i = 0; i < trozos.length; i++) {
+    var t = trozos[i].trim();
+    var m = /^([\d.,]+)\s*%(?:\s*\(neto\s*([^,]+,\d{2}|[^,)]+),\s*MWST\s*([^)]+)\))?/i.exec(t);
+    if (!m) continue;
+    lineas.push({
+      tipo: parsePorcentaje(m[1]),
+      neto: m[2] !== undefined ? parseImporte(m[2]) : null,
+      mwst: m[3] !== undefined ? parseImporte(m[3]) : null
+    });
+  }
+  if (lineas.length === 1 && lineas[0].neto === null && lineas[0].mwst === null) {
+    lineas[0].neto = typeof neto === 'number' ? neto : null;
+    lineas[0].mwst = typeof mwst === 'number' ? mwst : null;
+  }
+  return lineas;
+}
+
+function numeroOCero(valor) {
+  return typeof valor === 'number' && isFinite(valor) ? valor : 0;
+}
+
+// filas: objetos leídos de la hoja { fechaRecepcion, proveedor, fecha, numero, neto,
+// textoTipoMwst, mwst, total, moneda, url, revisar, motivo }.
+function construirResumenMes(filas, clave) {
+  var delMes = [];
+  for (var i = 0; i < (filas || []).length; i++) {
+    var f = filas[i];
+    if (subcarpetaAnioMes(f.fecha, f.fechaRecepcion) === clave) delMes.push(f);
+  }
+  delMes.sort(function (a, b) {
+    var fa = normalizarFechaIso(a.fecha) || normalizarFechaIso(a.fechaRecepcion) || '';
+    var fb = normalizarFechaIso(b.fecha) || normalizarFechaIso(b.fechaRecepcion) || '';
+    return fa < fb ? -1 : fa > fb ? 1 : 0;
+  });
+
+  var porMoneda = {};
+  var proveedores = {};
+  var tipos = {};
+  var paraRevisar = [];
+  var leidas = 0;
+  for (var j = 0; j < delMes.length; j++) {
+    var fila = delMes[j];
+    if (fila.revisar) {
+      paraRevisar.push({
+        proveedor: fila.proveedor || '',
+        numero: fila.numero || '',
+        total: typeof fila.total === 'number' ? fila.total : null,
+        moneda: fila.moneda || '',
+        motivo: String(fila.motivo || '').split('\n')[0],
+        url: fila.url || ''
+      });
+    }
+    if (typeof fila.total !== 'number') continue;
+    leidas++;
+    var moneda = fila.moneda || '?';
+    if (!porMoneda[moneda]) porMoneda[moneda] = { moneda: moneda, facturas: 0, neto: 0, mwst: 0, total: 0 };
+    porMoneda[moneda].facturas++;
+    porMoneda[moneda].neto += numeroOCero(fila.neto);
+    porMoneda[moneda].mwst += numeroOCero(fila.mwst);
+    porMoneda[moneda].total += fila.total;
+
+    var nombre = String(fila.proveedor || 'Sin proveedor').trim();
+    var claveProv = normalizarProveedor(nombre) + '|' + moneda;
+    if (!proveedores[claveProv]) proveedores[claveProv] = { proveedor: nombre, moneda: moneda, facturas: 0, total: 0 };
+    proveedores[claveProv].facturas++;
+    proveedores[claveProv].total += fila.total;
+
+    var lineas = desglosarTipoMwst(fila.textoTipoMwst, fila.neto, fila.mwst);
+    for (var k = 0; k < lineas.length; k++) {
+      var l = lineas[k];
+      if (l.tipo === null) continue;
+      var claveTipo = moneda + '|' + l.tipo;
+      if (!tipos[claveTipo]) tipos[claveTipo] = { moneda: moneda, tipo: l.tipo, neto: 0, mwst: 0 };
+      tipos[claveTipo].neto += numeroOCero(l.neto);
+      tipos[claveTipo].mwst += numeroOCero(l.mwst);
+    }
+  }
+
+  function valores(obj) {
+    return Object.keys(obj).map(function (c) { return obj[c]; });
+  }
+  function redondearCampos(o, campos) {
+    for (var c = 0; c < campos.length; c++) o[campos[c]] = redondear(o[campos[c]], 2);
+    return o;
+  }
+
+  return {
+    clave: clave,
+    nombre: nombreMes(clave),
+    facturas: delMes.length,
+    leidas: leidas,
+    filas: delMes,
+    porMoneda: valores(porMoneda).map(function (o) { return redondearCampos(o, ['neto', 'mwst', 'total']); }),
+    porProveedor: valores(proveedores)
+      .map(function (o) { return redondearCampos(o, ['total']); })
+      .sort(function (a, b) { return b.total - a.total; }),
+    porTipo: valores(tipos)
+      .map(function (o) { return redondearCampos(o, ['neto', 'mwst']); })
+      .sort(function (a, b) { return a.moneda === b.moneda ? b.tipo - a.tipo : (a.moneda < b.moneda ? -1 : 1); }),
+    paraRevisar: paraRevisar
+  };
+}
+
+function campoCsv(valor) {
+  var s = valor === null || valor === undefined ? '' : String(valor);
+  if (/[";\n\r]/.test(s)) s = '"' + s.replace(/"/g, '""') + '"';
+  return s;
+}
+
+function fechaSuiza(valor) {
+  var iso = normalizarFechaIso(valor);
+  if (!iso) return '';
+  var p = iso.split('-');
+  return p[2] + '.' + p[1] + '.' + p[0];
+}
+
+function importeCsv(valor) {
+  return typeof valor === 'number' && isFinite(valor) ? redondear(valor, 2).toFixed(2) : '';
+}
+
+// CSV con «;» (Excel en Suiza y España lo abre bien) y BOM para los acentos.
+function csvResumen(resumen) {
+  var cabecera = ['Fecha', 'Proveedor', 'Nº factura', 'Neto', 'Tipo MWST', 'MWST', 'Total', 'Moneda', 'Para revisar', 'Motivo', 'Archivo'];
+  var lineas = [cabecera.map(campoCsv).join(';')];
+  for (var i = 0; i < resumen.filas.length; i++) {
+    var f = resumen.filas[i];
+    lineas.push([
+      fechaSuiza(f.fecha) || fechaSuiza(f.fechaRecepcion),
+      f.proveedor || '',
+      f.numero === null || f.numero === undefined ? '' : String(f.numero),
+      importeCsv(f.neto),
+      f.textoTipoMwst || '',
+      importeCsv(f.mwst),
+      importeCsv(f.total),
+      f.moneda || '',
+      f.revisar ? 'Sí' : 'No',
+      String(f.motivo || '').split('\n')[0],
+      f.url || ''
+    ].map(campoCsv).join(';'));
+  }
+  return '﻿' + lineas.join('\r\n') + '\r\n';
+}
+
+function asuntoResumen(resumen) {
+  return 'Resumen de facturas de ' + resumen.nombre + ' (' + resumen.facturas + (resumen.facturas === 1 ? ' factura)' : ' facturas)');
+}
+
+function textoCorreoResumen(resumen, enlaces) {
+  var e = enlaces || {};
+  var l = ['Hola,', ''];
+  if (!resumen.facturas) {
+    l.push('En ' + resumen.nombre + ' no ha llegado ninguna factura.');
+  } else {
+    l.push('Este es el resumen de las facturas de ' + resumen.nombre + '.');
+    l.push('');
+    l.push('Facturas: ' + resumen.facturas + (resumen.leidas !== resumen.facturas ? ' (' + (resumen.facturas - resumen.leidas) + ' sin importes leídos)' : ''));
+    for (var i = 0; i < resumen.porMoneda.length; i++) {
+      var m = resumen.porMoneda[i];
+      l.push('Total ' + m.moneda + ': ' + formatoImporte(m.total) + ' (neto ' + formatoImporte(m.neto) + ', MWST ' + formatoImporte(m.mwst) + ')');
+    }
+    if (resumen.porTipo.length) {
+      l.push('');
+      l.push('MWST por tipo:');
+      for (var t = 0; t < resumen.porTipo.length; t++) {
+        var tp = resumen.porTipo[t];
+        l.push('- ' + formatoPorcentaje(tp.tipo) + ': neto ' + formatoImporte(tp.neto) + ' ' + tp.moneda + ', MWST ' + formatoImporte(tp.mwst) + ' ' + tp.moneda);
+      }
+    }
+    if (resumen.porProveedor.length) {
+      l.push('');
+      l.push('Por proveedor:');
+      for (var p = 0; p < resumen.porProveedor.length; p++) {
+        var pr = resumen.porProveedor[p];
+        l.push('- ' + pr.proveedor + ': ' + formatoImporte(pr.total) + ' ' + pr.moneda + ' (' + pr.facturas + (pr.facturas === 1 ? ' factura)' : ' facturas)'));
+      }
+    }
+    if (resumen.paraRevisar.length) {
+      l.push('');
+      l.push('Pendientes de revisar (' + resumen.paraRevisar.length + '). Sus importes están sumados arriba tal como se leyeron:');
+      for (var r = 0; r < resumen.paraRevisar.length; r++) {
+        var rv = resumen.paraRevisar[r];
+        l.push('- ' + (rv.proveedor || 'Sin proveedor') + (rv.numero ? ' nº ' + rv.numero : '') +
+          (rv.total !== null ? ' — ' + formatoImporte(rv.total) + ' ' + rv.moneda : '') + ': ' + (rv.motivo || 'marcada a mano'));
+      }
+    }
+  }
+  l.push('');
+  l.push('El detalle va en el archivo adjunto (CSV, se abre con Excel).');
+  if (e.carpeta) l.push('Archivos del mes: ' + e.carpeta);
+  if (e.hoja) l.push('Hoja completa: ' + e.hoja);
+  l.push('');
+  l.push('Facturas en orden');
+  return l.join('\n');
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
+    claveMesValida: claveMesValida,
+    mesAnterior: mesAnterior,
+    nombreMes: nombreMes,
+    desglosarTipoMwst: desglosarTipoMwst,
+    construirResumenMes: construirResumenMes,
+    csvResumen: csvResumen,
+    asuntoResumen: asuntoResumen,
+    textoCorreoResumen: textoCorreoResumen,
     esCupoDiarioAgotado: esCupoDiarioAgotado,
     pausaCupoActiva: pausaCupoActiva,
     primerMensajeNuevoEnHilo: primerMensajeNuevoEnHilo,
