@@ -520,6 +520,8 @@ function aplicarFormatoFacturas(hoja) {
   hoja.setTabColor('#1B3A4B');
   hoja.getRange('A:A').setNumberFormat('dd/mm/yyyy hh:mm');
   hoja.getRange('D:D').setNumberFormat('dd/mm/yyyy');
+  // Nº de factura como texto: si no, «0042» pierde el cero y 4711 se trata como número.
+  hoja.getRange('E:E').setNumberFormat('@');
   hoja.getRange('F:F').setNumberFormat('#,##0.00');
   hoja.getRange('H:I').setNumberFormat('#,##0.00');
   hoja.getRange('K:K').setNumberFormat('0.00');
@@ -662,6 +664,22 @@ function compactarFacturas(hoja) {
     movidas++;
   }
   if (movidas) registrar('INFO', 'He subido ' + movidas + ' factura(s) que estaban al final de la hoja.');
+  // Filas antiguas con el nº guardado como número: lo paso a texto.
+  if (filas.length) {
+    var rango = hoja.getRange(2, 5, filas.length, 1);
+    var valores = rango.getValues();
+    var cambiadas = false;
+    for (var k = 0; k < valores.length; k++) {
+      if (typeof valores[k][0] === 'number') {
+        valores[k][0] = String(valores[k][0]);
+        cambiadas = true;
+      }
+    }
+    if (cambiadas) {
+      rango.setNumberFormat('@');
+      rango.setValues(valores);
+    }
+  }
   return movidas;
 }
 
@@ -694,12 +712,13 @@ function filasParaDuplicados(hoja) {
 function anadirFilaFactura(hoja, datos) {
   var fila = ultimaFilaConDatos(hoja) + 1;
   if (fila > hoja.getMaxRows()) hoja.insertRowsAfter(hoja.getMaxRows(), 50);
+  hoja.getRange(fila, 5).setNumberFormat('@');
   hoja.getRange(fila, 1, 1, 16).setValues([[
     datos.fechaRecepcion || new Date(),
     datos.remitente || '',
     datos.proveedor || '',
     isoAFechaHoja(datos.fecha),
-    datos.numero || '',
+    datos.numero === null || datos.numero === undefined ? '' : String(datos.numero),
     datos.neto === null || datos.neto === undefined ? '' : datos.neto,
     datos.textoTipoMwst || '',
     datos.mwst === null || datos.mwst === undefined ? '' : datos.mwst,
