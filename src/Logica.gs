@@ -50,6 +50,7 @@ function configDefecto() {
     avisarPorEmail: true,
     correoGestor: '',
     resumenMensual: true,
+    enviarABexio: false,
     modeloGemini: 'gemini-3.8-flash',
     maxPorEjecucion: 5,
     maxPorDia: 60,
@@ -98,6 +99,7 @@ function filasConfigInicial() {
     ['Correo de avisos', '', 'Si lo rellenas, te escribimos cuando una pasada deje facturas para revisar.'],
     ['Avisar por correo', 'SI', 'SI o NO.'],
     ['Correo del gestor', '', 'Email del gestor o asesor. Recibe el resumen mensual junto con el «Correo de avisos». Varios, separados por comas.'],
+    ['Enviar a bexio', 'NO', 'SI: cada factura nueva se sube también a la bandeja de entrada de bexio. Antes conecta bexio desde el menú Facturas en orden.'],
     ['Enviar resumen mensual', 'SI', 'SI: el día 1 de cada mes, a las 7:00, se envía el resumen del mes anterior con un CSV. NO: no se envía.'],
     ['Modelo de Gemini', 'gemini-3.8-flash', 'Modelo que lee las facturas. Cámbialo solo si sabes cuál quieres usar.'],
     ['Máximo por pasada', 5, 'Cuántas facturas se envían a Gemini como mucho cada 5 minutos. Así no te comes el cupo del plan gratis de golpe.'],
@@ -622,6 +624,7 @@ function parsearConfigPlana(filas) {
     avisarPorEmail: esSi(alguna(['AVISAR POR CORREO']), defecto.avisarPorEmail),
     correoGestor: alguna(['CORREO DEL GESTOR']) == null ? '' : String(alguna(['CORREO DEL GESTOR'])).trim(),
     resumenMensual: esSi(alguna(['ENVIAR RESUMEN MENSUAL']), defecto.resumenMensual),
+    enviarABexio: esSi(alguna(['ENVIAR A BEXIO']), defecto.enviarABexio),
     modeloGemini: textoClave(['MODELO DE GEMINI'], defecto.modeloGemini),
     maxPorEjecucion: Math.round(numeroEnRangoO(alguna(['MÁXIMO POR PASADA', 'MAXIMO POR PASADA']), defecto.maxPorEjecucion, 1, 50)),
     maxPorDia: Math.round(numeroEnRangoO(alguna(['MÁXIMO POR DÍA', 'MAXIMO POR DIA']), defecto.maxPorDia, 1, 5000)),
@@ -1237,8 +1240,49 @@ function textoCorreoResumen(resumen, enlaces) {
   return l.join('\n');
 }
 
+
+// ---------------------------------------------------------------------------
+// bexio: ayudas puras.
+
+function idDriveDeUrl(url) {
+  var s = String(url || '');
+  var m = /\/d\/([a-zA-Z0-9_-]{10,})/.exec(s) || /[?&]id=([a-zA-Z0-9_-]{10,})/.exec(s);
+  return m ? m[1] : '';
+}
+
+// La descripción del archivo de Drive guarda «bexio:<id>» para no subirlo dos veces.
+function idBexioDeDescripcion(descripcion) {
+  var m = /(?:^|\s)bexio:(\d+)/.exec(String(descripcion || ''));
+  return m ? m[1] : '';
+}
+
+function marcarDescripcionBexio(descripcion, id) {
+  var previa = String(descripcion || '').trim();
+  return (previa ? previa + ' ' : '') + 'bexio:' + (id || 'subido');
+}
+
+function mensajeErrorBexio(codigo, texto) {
+  var detalle = '';
+  try {
+    var json = JSON.parse(texto);
+    detalle = json.message || json.error_description || json.error || '';
+  } catch (e) {
+    detalle = String(texto || '').slice(0, 200);
+  }
+  var pista = '';
+  if (codigo === 401) pista = 'El token no es válido o ha caducado (duran 60 días). Crea otro y vuelve a conectar.';
+  else if (codigo === 403) pista = 'El token no tiene permiso para subir archivos (permiso «file»).';
+  else if (codigo === 413) pista = 'El archivo es demasiado grande para bexio.';
+  else if (codigo === 429) pista = 'bexio pide ir más despacio. Se puede reenviar más tarde.';
+  return 'bexio respondió ' + codigo + (detalle ? ': ' + detalle : '') + (pista ? '. ' + pista : '');
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
+    idDriveDeUrl: idDriveDeUrl,
+    idBexioDeDescripcion: idBexioDeDescripcion,
+    marcarDescripcionBexio: marcarDescripcionBexio,
+    mensajeErrorBexio: mensajeErrorBexio,
     claveMesValida: claveMesValida,
     mesAnterior: mesAnterior,
     nombreMes: nombreMes,

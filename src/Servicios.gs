@@ -360,6 +360,7 @@ function procesarUnAdjunto(adj, mensaje, decision, idInterno, ctx, llamadasYaHec
   var detalle = (preparada.proveedor || adj.getName()) + (preparada.numero ? ' nº ' + preparada.numero : '');
   if (preparada.idioma) detalle += ' (' + preparada.idioma + ')';
   registrar(preparada.error || !guardado ? 'ERROR' : 'OK', detalle + ' — ' + (preparada.revisar ? unirMotivos(preparada.motivos) : 'leída'));
+  if (guardado) enviarFacturaABexioSiToca(archivo, ctx.config, detalle);
 
   return {
     transitorio: false,
@@ -972,4 +973,157 @@ function asegurarActivadorResumen() {
   }
   if (!hay) ScriptApp.newTrigger('resumenMensualAutomatico').timeBased().onMonthDay(1).atHour(7).create();
   PropertiesService.getScriptProperties().setProperty('ACTIVADOR_RESUMEN', '1');
+}
+
+// ---------------------------------------------------------------------------
+// bexio: cada factura guardada en Drive se sube también a la bandeja de entrada
+// (Posteingang) de bexio, donde el cliente o su gestor la contabiliza.
+// API: POST https://api.bexio.com/3.0/files, multipart, campo «file», permiso «file».
+// El token va en las propiedades del script (BEXIO_TOKEN); nunca en la hoja ni en el código.
+
+var BEXIO_API = 'https://api.bexio.com';
+
+function tokenBexio() {
+  var t = PropertiesService.getScriptProperties().getProperty('BEXIO_TOKEN');
+  return t && String(t).trim() ? String(t).trim() : '';
+}
+
+function subirABexio(blob) {
+  var token = tokenBexio();
+  if (!token) throw new Error('Falta el token de bexio. Usa Facturas en orden → Conectar con bexio.');
+  var res = UrlFetchApp.fetch(BEXIO_API + '/3.0/files', {
+    method: 'post',
+    headers: { Authorization: 'Bearer ' + token, Accept: 'application/json' },
+    payload: { file: blob },
+    muteHttpExceptions: true
+  });
+  var codigo = res.getResponseCode();
+  var texto = ocultarSecreto(res.getContentText() || '', token);
+  if (codigo < 200 || codigo >= 300) {
+    var error = new Error(mensajeErrorBexio(codigo, texto));
+    error.codigo = codigo;
+    throw error;
+  }
+  var datos = JSON.parse(texto);
+  var archivo = Array.isArray(datos) ? datos[0] : datos;
+  return archivo && archivo.id != null ? String(archivo.id) : '';
+}
+
+// Sube un archivo de Drive una sola vez: la descripción del archivo guarda el id de bexio.
+function subirArchivoDriveABexio(archivo) {
+  var previo = idBexioDeDescripcion(archivo.getDescription());
+  if (previo) return { id: previo, nuevo: false };
+  var id = subirABexio(archivo.getBlob());
+  archivo.setDescription(marcarDescripcionBexio(archivo.getDescription(), id));
+  return { id: id, nuevo: true };
+}
+
+// Lo llama procesarUnAdjunto tras guardar la factura en Drive.
+function enviarFacturaABexioSiToca(archivo, config, detalle) {
+  if (!config.enviarABexio || !archivo) return;
+  if (!tokenBexio()) {
+    registrar('AVISO', 'bexio: «Enviar a bexio» está en SI pero falta el token. Usa Facturas en orden → Conectar con bexio.');
+    return;
+  }
+  try {
+    var r = subirArchivoDriveABexio(archivo);
+    registrar('OK', 'bexio: ' + detalle + ' subida a la bandeja de entrada (id ' + r.id + ').');
+  } catch (e) {
+    registrar('ERROR', 'bexio: no pude subir ' + detalle + ': ' + e.message + ' Puedes reenviarla con Facturas en orden → Enviar a bexio las facturas de un mes.');
+  }
+}
+
+function menuConectarBexio() {
+  var ui = SpreadsheetApp.getUi();
+  var r = ui.prompt('Conectar con bexio',
+    'Pega aquí tu token de bexio (developer.bexio.com → Personal Access Tokens). Se guarda en las propiedades del script, no en la hoja. Déjalo vacío y pulsa Aceptar para borrar el token guardado.',
+    ui.ButtonSet.OK_CANCEL);
+  if (r.getSelectedButton() !== ui.Button.OK) return;
+  var token = String(r.getResponseText() || '').replace(/^Bearer\s+/i, '').trim();
+  var props = PropertiesService.getScriptProperties();
+  if (!token) {
+    props.deleteProperty('BEXIO_TOKEN');
+    avisarUi('bexio', 'He borrado el token de bexio. Ya no se sube nada.');
+    return;
+  }
+  var res = UrlFetchApp.fetch(BEXIO_API + '/3.0/files?limit=1', {
+    headers: { Authorization: 'Bearer ' + token, Accept: 'application/json' },
+    muteHttpExceptions: true
+  });
+  var codigo = res.getResponseCode();
+  if (codigo !== 200) {
+    avisarUi('bexio', 'bexio no acepta ese token (' + mensajeErrorBexio(codigo, ocultarSecreto(res.getContentText() || '', token)) + '). No lo he guardado.');
+    return;
+  }
+  props.setProperty('BEXIO_TOKEN', token);
+  var libro = obtenerLibro();
+  asegurarHojaConfig(libro);
+  var config = leerConfig();
+  registrar('INFO', 'bexio: conectado. Token guardado en las propiedades del script.');
+  avisarUi('bexio', 'Conectado con bexio.\n' + (config.enviarABexio
+    ? 'Cada factura nueva se subirá a la bandeja de entrada de bexio.'
+    : 'Para que se suban las facturas nuevas, pon «Enviar a bexio» en SI en la pestaña Config.') +
+    '\nLos tokens personales de bexio caducan a los 60 días: renuévalo antes.');
+}
+
+function menuEnviarMesABexio() {
+  var ui = SpreadsheetApp.getUi();
+  if (!tokenBexio()) {
+    avisarUi('bexio', 'Primero conecta bexio: Facturas en orden → Conectar con bexio.');
+    return;
+  }
+  var propuesta = mesAnterior(new Date());
+  var r = ui.prompt('Enviar a bexio', 'Mes a enviar (AAAA-MM). Vacío = ' + propuesta + '. Las facturas ya subidas no se repiten.', ui.ButtonSet.OK_CANCEL);
+  if (r.getSelectedButton() !== ui.Button.OK) return;
+  var clave = String(r.getResponseText() || '').trim() || propuesta;
+  if (!claveMesValida(clave)) {
+    avisarUi('bexio', '«' + clave + '» no es un mes válido. Escríbelo así: 2026-11.');
+    return;
+  }
+  var hoja = asegurarHojaFacturas(obtenerLibro());
+  var filas = construirResumenMes(leerFilasParaResumen(hoja), clave).filas;
+  var nuevas = 0, yaEstaban = 0, sinArchivo = 0, errores = [];
+  for (var i = 0; i < filas.length; i++) {
+    var idDrive = idDriveDeUrl(filas[i].url);
+    var detalle = (filas[i].proveedor || 'Sin proveedor') + (filas[i].numero ? ' nº ' + filas[i].numero : '');
+    if (!idDrive) { sinArchivo++; continue; }
+    try {
+      var res = subirArchivoDriveABexio(DriveApp.getFileById(idDrive));
+      if (res.nuevo) nuevas++; else yaEstaban++;
+    } catch (e) {
+      errores.push(detalle + ': ' + e.message);
+    }
+  }
+  var texto = 'bexio, ' + nombreMes(clave) + ': ' + nuevas + ' subidas, ' + yaEstaban + ' ya estaban' +
+    (sinArchivo ? ', ' + sinArchivo + ' sin archivo' : '') + (errores.length ? ', ' + errores.length + ' con error' : '') + '.';
+  registrar(errores.length ? 'ERROR' : 'OK', texto + (errores.length ? ' ' + errores.join(' | ') : ''));
+  avisarUi('bexio', texto + (errores.length ? '\n' + errores.join('\n') : ''));
+}
+
+// Diagnóstico: lista los últimos archivos de bexio (también los archivados) con su estado.
+function menuComprobarBexio() {
+  var token = tokenBexio();
+  if (!token) {
+    avisarUi('bexio', 'Primero conecta bexio: Facturas en orden → Conectar con bexio.');
+    return;
+  }
+  var res = UrlFetchApp.fetch(BEXIO_API + '/3.0/files?archived_state=all&limit=10&order_by=id_desc', {
+    headers: { Authorization: 'Bearer ' + token, Accept: 'application/json' },
+    muteHttpExceptions: true
+  });
+  var codigo = res.getResponseCode();
+  var texto = ocultarSecreto(res.getContentText() || '', token);
+  if (codigo !== 200) {
+    avisarUi('bexio', mensajeErrorBexio(codigo, texto));
+    return;
+  }
+  var lista = JSON.parse(texto) || [];
+  var lineas = lista.map(function (f) {
+    return f.id + ' · ' + f.name + '.' + f.extension + ' · archivado: ' + (f.is_archived ? 'sí' : 'no') +
+      ' · origen: ' + (f.source_type || 'ninguno') + ' · en un documento: ' + (f.is_referenced ? 'sí' : 'no') +
+      ' · ' + f.created_at;
+  });
+  var resumen = 'bexio: ' + lista.length + ' archivos recientes.\n' + (lineas.join('\n') || '(ninguno)');
+  registrar('INFO', resumen.replace(/\n/g, ' | '));
+  avisarUi('bexio', resumen);
 }

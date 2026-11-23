@@ -15,6 +15,10 @@ function onOpen() {
     .addItem('Reanudar Gemini ahora', 'reanudarGemini')
     .addItem('Enviar resumen de un mes…', 'menuEnviarResumen')
     .addSeparator()
+    .addItem('Conectar con bexio…', 'menuConectarBexio')
+    .addItem('Enviar a bexio las facturas de un mes…', 'menuEnviarMesABexio')
+    .addItem('Comprobar archivos en bexio', 'menuComprobarBexio')
+    .addSeparator()
     .addItem('Instalar activador (cada 5 min)', 'instalarActivador')
     .addItem('Quitar activador', 'quitarActivador')
     .addToUi();
