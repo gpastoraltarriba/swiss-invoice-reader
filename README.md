@@ -10,11 +10,12 @@ La hoja, los menús y esta documentación están en español. Las facturas puede
 
 1. Busca en la bandeja de entrada correos con adjuntos que todavía no tengan la etiqueta `facturas-procesadas`.
 2. Se salta las imágenes diminutas (logos y firmas del correo). Se queda con PDF, JPG, PNG, WEBP y HEIC.
-3. Envía el archivo a Gemini y le pide los datos en JSON: proveedor, fecha, número, neto, tipos de MWST, impuesto, total, moneda, idioma y una confianza de 0 a 1.
+3. Envía el archivo a Gemini y le pide los datos en JSON: proveedor, fecha, número, neto, tipos de MWST, impuesto, total, fecha de vencimiento o plazo de pago, si ya está pagada, moneda, idioma y una confianza de 0 a 1.
 4. Comprueba él solo si la fila hay que revisarla. Las reglas están más abajo y son las mismas que ejecutan los tests.
 5. Guarda el archivo en Drive, en una subcarpeta `AAAA-MM`, con un nombre como `2026-11-05_Muller_Holz_AG_2026-0142.pdf`.
 6. Añade una fila. Si hay que revisarla, marca la casilla y la fila se pone roja, con todos los motivos juntos.
 7. Si lo has pedido, te manda un correo con el resumen.
+8. Cada mañana, a las 8:00, avisa por correo de las facturas sin pagar que vencen en los próximos días (3, de serie) y, una vez más, de las que ya han vencido. Deja de avisar en cuanto marcas la casilla «Pagada».
 
 Si Gemini falla por estar saturado (error 429 o 5xx), espera y lo reintenta. Si sigue sin poder, deja el correo sin etiqueta para probarlo en la siguiente pasada. Si el fallo es definitivo, igual guarda el archivo, escribe la fila con el motivo y etiqueta el correo como error para no intentarlo en bucle.
 

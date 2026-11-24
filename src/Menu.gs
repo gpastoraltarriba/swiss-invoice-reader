@@ -6,6 +6,8 @@
 
 var COLOR_REVISION = '#F4C7C3';
 var COLOR_NORMAL = '#ffffff';
+// Columnas de la pestaña Facturas (A … S). Las tres últimas son las del vencimiento.
+var COLUMNAS_FACTURAS = 19;
 
 function onOpen() {
   SpreadsheetApp.getUi()
@@ -16,6 +18,7 @@ function onOpen() {
     .addItem('Vaciar y dejar como plantilla…', 'vaciarComoPlantilla')
     .addItem('Reanudar Gemini ahora', 'reanudarGemini')
     .addItem('Enviar resumen de un mes…', 'menuEnviarResumen')
+    .addItem('Avisar ahora de pagos pendientes', 'menuAvisosPago')
     .addSeparator()
     .addItem('Conectar con bexio…', 'menuConectarBexio')
     .addItem('Enviar a bexio las facturas de un mes…', 'menuEnviarMesABexio')
@@ -70,6 +73,7 @@ function setup() {
   quitarActivadorSilencioso();
   ScriptApp.newTrigger('procesarBandeja').timeBased().everyMinutes(5).create();
   asegurarActivadorResumen();
+  asegurarActivadorVencimientos();
 
   var clave = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
   var lineas = [
@@ -146,6 +150,7 @@ function revisarConfiguracion() {
     'Comprobar el mes: ' + (config.comprobarMes ? 'sí' : 'no'),
     'Imágenes por debajo de ' + config.umbralImagenBytes + ' bytes se ignoran. Tope de archivo: ' + config.maxMb + ' MB.',
     'Avisos a: ' + (config.emailAvisos || '(nadie)'),
+    'Avisos de vencimiento: ' + (config.avisarVencimientos ? 'sí, ' + config.diasAvisoPago + ' días antes y al vencer' : 'no'),
     'Activador cada 5 min: ' + (activo ? 'instalado' : 'no instalado')
   ];
   avisarUi('Configuración', lineas.join('\n'));
@@ -166,6 +171,17 @@ function menuEnviarResumen() {
   texto += res.enviado ? 'Enviado a ' + res.destinatarios.join(', ') + '.' : 'No lo he enviado: rellena «Correo de avisos» o «Correo del gestor» en Config.';
   if (res.urlCsv) texto += '\nEl CSV está en la carpeta ' + clave + ' de Drive.';
   avisarUi('Resumen mensual', texto);
+}
+
+function menuAvisosPago() {
+  var res = enviarAvisosPago();
+  var texto;
+  if (res.motivo === 'ocupado') texto = 'Otra tarea está en curso. Espera un minuto y vuelve a intentarlo.';
+  else if (res.motivo === 'nada') texto = 'No hay facturas sin pagar que venzan en los próximos días ni vencidas pendientes de avisar.';
+  else if (res.motivo === 'sin_correo') texto = 'Hay ' + res.avisadas + ' pago(s) por avisar, pero falta un correo válido en «Correo de avisos» (pestaña Config).';
+  else if (res.motivo === 'error') texto = 'No he podido enviar el correo. Mira la pestaña Registro.';
+  else texto = 'Enviado a ' + res.destinatarios.join(', ') + ': ' + res.avisadas + ' factura(s).';
+  avisarUi('Avisos de pago', texto);
 }
 
 function reanudarGemini() {
@@ -239,7 +255,7 @@ function textoResumen(resumen) {
 }
 
 function pintarFila(hoja, numeroFila, revisar) {
-  hoja.getRange(numeroFila, 1, 1, 15).setBackground(revisar ? COLOR_REVISION : COLOR_NORMAL);
+  hoja.getRange(numeroFila, 1, 1, 18).setBackground(revisar ? COLOR_REVISION : COLOR_NORMAL);
 }
 
 function valorRevisar(valor) {
@@ -309,6 +325,7 @@ function prepararClienteNuevo() {
   if (activar) {
     ScriptApp.newTrigger('procesarBandeja').timeBased().everyMinutes(5).create();
     asegurarActivadorResumen();
+    asegurarActivadorVencimientos();
   }
 
   registrar('INFO', 'Hoja preparada para ' + negocio + '. Carpeta «' + carpeta.getName() + '». Lectura automática: ' + (activar ? 'sí' : 'no') + '.');
@@ -319,7 +336,7 @@ function prepararClienteNuevo() {
     'Listo: «' + libro.getName() + '».',
     'Carpeta de Drive: ' + carpeta.getName(),
     'Avisos y resumen a: ' + [listaCorreos(correoCliente).join(', '), listaCorreos(correoGestor).join(', ')].filter(function (x) { return x; }).join(' · '),
-    activar ? 'Leo el correo cada 5 minutos y el día 1 envío el resumen del mes.' : 'La lectura automática está parada. Actívala con «Instalar activador» cuando el cliente esté listo.',
+    activar ? 'Leo el correo cada 5 minutos, aviso cada mañana de los pagos que vencen y el día 1 envío el resumen del mes.' : 'La lectura automática está parada. Actívala con «Instalar activador» cuando el cliente esté listo.',
     cuenta ? 'Las facturas se leen del Gmail de: ' + cuenta + '. El cliente las reenvía ahí.' : '',
     clave && String(clave).trim() ? 'La clave de Gemini está guardada.' : 'Falta la clave de Gemini: editor → Propiedades del script → GEMINI_API_KEY.',
     'bexio: cuando el cliente lo quiera, Conectar con bexio y pon «Enviar a bexio» en SI.'
@@ -333,16 +350,18 @@ function vaciarDatosDeCliente(libro) {
   propiedadesDeCliente().forEach(function (p) { props.deleteProperty(p); });
   quitarActivadorSilencioso();
   ScriptApp.getProjectTriggers().forEach(function (t) {
-    if (t.getHandlerFunction() === 'resumenMensualAutomatico') ScriptApp.deleteTrigger(t);
+    var f = t.getHandlerFunction();
+    if (f === 'resumenMensualAutomatico' || f === 'avisosPagoAutomatico') ScriptApp.deleteTrigger(t);
   });
   asegurarZonaHoraria(libro);
   var hoja = asegurarHojaFacturas(libro);
   var ultima = ultimaFilaConDatos(hoja);
   if (ultima >= 2) {
-    var rango = hoja.getRange(2, 1, ultima - 1, 16);
+    var rango = hoja.getRange(2, 1, ultima - 1, COLUMNAS_FACTURAS);
     rango.clearContent();
     rango.setBackground(COLOR_NORMAL);
     hoja.getRange(2, 13, ultima - 1, 1).insertCheckboxes();
+    hoja.getRange(2, 18, ultima - 1, 1).insertCheckboxes();
   }
   var registro = asegurarHojaRegistro(libro);
   if (registro.getLastRow() > 1) registro.getRange(2, 1, registro.getLastRow() - 1, 3).clearContent();
@@ -360,7 +379,7 @@ function vaciarComoPlantilla() {
   var r = ui.alert('Dejar como plantilla',
     'Esto vacía ESTA hoja para usarla de plantilla:\n' +
     '- borra ' + filas + ' facturas de la pestaña Facturas y todo el Registro;\n' +
-    '- para la lectura del correo y el resumen mensual;\n' +
+    '- para la lectura del correo, los avisos de pago y el resumen mensual;\n' +
     '- quita el token de bexio y los correos de Config;\n' +
     '- la renombra «Plantilla — Facturas en orden».\n\n' +
     'Los archivos de Drive no se borran. Hazlo en una COPIA, no en la hoja que estás usando con un cliente.\n\n¿Seguimos?',

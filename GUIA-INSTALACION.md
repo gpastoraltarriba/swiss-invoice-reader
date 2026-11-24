@@ -110,7 +110,7 @@ Cuando ya hayas mirado una fila roja y esté bien, quita la marca de la casilla 
 
 `setup` ya instaló el activador. Cada 5 minutos mira si hay correo nuevo. Google a veces lo lanza un poco más tarde: no es un reloj exacto.
 
-Para verlo: en el editor, menú de la izquierda, el icono del reloj **Activadores**. Tiene que haber uno, función `procesarBandeja`, basado en el tiempo, cada 5 minutos.
+Para verlo: en el editor, menú de la izquierda, el icono del reloj **Activadores**. Tiene que haber tres: `procesarBandeja` cada 5 minutos, `resumenMensualAutomatico` el día 1 de cada mes y `avisosPagoAutomatico` cada día hacia las 8:00 (avisos de facturas que vencen).
 
 Desde el menú de la hoja puedes instalarlo otra vez o quitarlo. Instalarlo de nuevo no crea dos: borra el anterior y pone uno.
 

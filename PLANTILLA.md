@@ -24,6 +24,9 @@ Una fila por factura. Si el PDF trae varios tipos de MWST, siguen siendo una sol
 | N | Motivo | Todas las razones que se cumplen, una por línea. Se queda aunque quites la casilla. |
 | O | Idioma | Código que detectó Gemini: de, it, es, pt, fr o en. |
 | P | Id interno | Oculta. Sirve para no cargar dos veces el mismo adjunto. No la borres ni la rellenes a mano. |
+| Q | Vence | Día en que hay que pagarla. Gemini lo lee de la fecha de pago («Zahlbar bis», «scadenza»…) o lo calcula con el plazo («innert 30 Tagen»). Vacío si no aparece. Puedes escribirlo tú. |
+| R | Pagada | Casilla. Viene marcada en tickets y recibos ya pagados. Márcala cuando pagues una factura y dejamos de avisarte. |
+| S | Aviso de pago | Oculta. Guarda qué aviso se mandó ya (`proxima` o `vencida` y la fecha) para no repetirlo. |
 
 La fila de títulos va fija. Neto, MWST y Total llevan formato de número con dos decimales (el aspecto, coma o punto, lo pone el idioma de la hoja: Archivo → Configuración). La confianza lleva dos decimales. Hay un filtro en la fila 1 para quedarte solo con las que tienen Revisar marcado.
 
@@ -54,6 +57,8 @@ Dos columnas que importan: **Clave** y **Valor**. La tercera explica para qué s
 | Nombre de la carpeta | Facturas recibidas | Carpeta de Drive. Si le cambias el nombre, borra «Id de la carpeta» y ejecuta `setup`. |
 | Correo de avisos | (vacío) | Si lo rellenas, te escribe cuando una pasada deje filas para revisar. |
 | Avisar por correo | SI | SI o NO. |
+| Avisar de vencimientos | SI | Cada mañana a las 8:00 manda al «Correo de avisos» las facturas sin pagar que vencen pronto o han vencido. |
+| Días de aviso antes del pago | 3 | Antelación del primer aviso. Luego hay un segundo aviso el día después de vencer si sigue sin marcar «Pagada». |
 | Modelo de Gemini | gemini-2.5-flash | No lo cambies si no sabes qué modelo quieres. |
 | Máximo por pasada | 5 | Cuántas facturas se envían a Gemini como mucho en cada despertar (cada 5 minutos). |
 | Máximo por día | 60 | Tope diario. Lo que no quepa se queda en Gmail y sigue al día siguiente. |

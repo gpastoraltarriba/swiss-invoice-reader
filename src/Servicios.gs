@@ -49,6 +49,11 @@ function procesarBandejaConLock() {
   } catch (eActivador) {
     Logger.log('No pude instalar el activador del resumen: ' + eActivador);
   }
+  try {
+    if (!props.getProperty('ACTIVADOR_VENCIMIENTOS')) asegurarActivadorVencimientos();
+  } catch (eActivadorPagos) {
+    Logger.log('No pude instalar el activador de vencimientos: ' + eActivadorPagos);
+  }
 
   try {
     asegurarZonaHoraria(obtenerLibro());
@@ -354,7 +359,9 @@ function procesarUnAdjunto(adj, mensaje, decision, idInterno, ctx, llamadasYaHec
     revisar: preparada.revisar,
     motivos: preparada.motivos,
     idioma: preparada.idioma,
-    idInterno: idInterno
+    idInterno: idInterno,
+    vencimiento: preparada.vencimiento,
+    pagada: preparada.pagada
   });
 
   var detalle = (preparada.proveedor || adj.getName()) + (preparada.numero ? ' nº ' + preparada.numero : '');
@@ -543,6 +550,7 @@ function aplicarFormatoFacturas(hoja) {
   hoja.getRange('F:F').setNumberFormat('#,##0.00');
   hoja.getRange('H:I').setNumberFormat('#,##0.00');
   hoja.getRange('K:K').setNumberFormat('0.00');
+  hoja.getRange('Q:Q').setNumberFormat('dd/mm/yyyy');
   hoja.getRange('G:G').setWrap(true);
   hoja.getRange('N:N').setWrap(true);
   hoja.setColumnWidth(1, 150);
@@ -560,11 +568,18 @@ function aplicarFormatoFacturas(hoja) {
   hoja.setColumnWidth(13, 90);
   hoja.setColumnWidth(14, 360);
   hoja.setColumnWidth(15, 80);
-  hoja.getRange(1, 1, 1, 16).setFontWeight('bold').setBackground('#1B3A4B').setFontColor('#ffffff');
+  hoja.setColumnWidth(17, 110);
+  hoja.setColumnWidth(18, 80);
+  hoja.getRange(1, 1, 1, COLUMNAS_FACTURAS).setFontWeight('bold').setBackground('#1B3A4B').setFontColor('#ffffff');
   hoja.getRange(1, 16).setNote('Lo usa el script para no cargar dos veces el mismo adjunto. No lo borres ni lo enseñes: está oculta a propósito.');
+  hoja.getRange(1, 17).setNote('Día en que hay que pagar la factura. Lo lee Gemini; si está mal o vacío, puedes escribirlo tú.');
+  hoja.getRange(1, 18).setNote('Márcala cuando pagues la factura: dejamos de avisarte de su vencimiento.');
+  hoja.getRange(1, 19).setNote('Lo usa el script para no repetir el mismo aviso de pago. Oculta a propósito.');
   hoja.hideColumns(16);
+  hoja.hideColumns(19);
   if (hoja.getMaxRows() > 1) {
     hoja.getRange(2, 13, hoja.getMaxRows() - 1, 1).insertCheckboxes();
+    hoja.getRange(2, 18, hoja.getMaxRows() - 1, 1).insertCheckboxes();
   }
   asegurarFormatoCondicional(hoja);
   if (!hoja.getFilter()) {
@@ -588,7 +603,7 @@ function asegurarFormatoCondicional(hoja) {
   var regla = SpreadsheetApp.newConditionalFormatRule()
     .whenFormulaSatisfied('=$M2=TRUE')
     .setBackground(COLOR_REVISION)
-    .setRanges([hoja.getRange('A2:O')])
+    .setRanges([hoja.getRange('A2:R')])
     .build();
   filtradas.push(regla);
   hoja.setConditionalFormatRules(filtradas);
@@ -676,8 +691,9 @@ function compactarFacturas(hoja) {
     var destino = i + 2;
     var origen = filas[i];
     if (origen === destino) continue;
-    hoja.getRange(origen, 1, 1, 16).moveTo(hoja.getRange(destino, 1));
+    hoja.getRange(origen, 1, 1, COLUMNAS_FACTURAS).moveTo(hoja.getRange(destino, 1));
     hoja.getRange(origen, 13).insertCheckboxes();
+    hoja.getRange(origen, 18).insertCheckboxes();
     pintarFila(hoja, origen, false);
     movidas++;
   }
@@ -731,7 +747,7 @@ function anadirFilaFactura(hoja, datos) {
   var fila = ultimaFilaConDatos(hoja) + 1;
   if (fila > hoja.getMaxRows()) hoja.insertRowsAfter(hoja.getMaxRows(), 50);
   hoja.getRange(fila, 5).setNumberFormat('@');
-  hoja.getRange(fila, 1, 1, 16).setValues([[
+  hoja.getRange(fila, 1, 1, COLUMNAS_FACTURAS).setValues([[
     datos.fechaRecepcion || new Date(),
     datos.remitente || '',
     datos.proveedor || '',
@@ -747,7 +763,10 @@ function anadirFilaFactura(hoja, datos) {
     false,
     unirMotivos(datos.motivos),
     datos.idioma || '',
-    datos.idInterno || ''
+    datos.idInterno || '',
+    isoAFechaHoja(datos.vencimiento),
+    datos.pagada === true,
+    ''
   ]]);
   if (datos.urlArchivo) {
     hoja.getRange(fila, 12).setRichTextValue(
@@ -756,6 +775,8 @@ function anadirFilaFactura(hoja, datos) {
   }
   hoja.getRange(fila, 13).insertCheckboxes();
   hoja.getRange(fila, 13).setValue(datos.revisar === true);
+  hoja.getRange(fila, 18).insertCheckboxes();
+  hoja.getRange(fila, 18).setValue(datos.pagada === true);
   pintarFila(hoja, fila, datos.revisar === true);
   return fila;
 }
@@ -973,6 +994,108 @@ function asegurarActivadorResumen() {
   }
   if (!hay) ScriptApp.newTrigger('resumenMensualAutomatico').timeBased().onMonthDay(1).atHour(7).create();
   PropertiesService.getScriptProperties().setProperty('ACTIVADOR_RESUMEN', '1');
+}
+
+// ---------------------------------------------------------------------------
+// Avisos de pago: cada mañana, las facturas sin pagar que vencen pronto o ya han
+// vencido van por correo al «Correo de avisos». La decisión está en Logica.gs.
+
+function leerFilasParaPagos(hoja) {
+  var ultima = ultimaFilaConDatos(hoja);
+  if (ultima < 2) return [];
+  var v = hoja.getRange(2, 1, ultima - 1, COLUMNAS_FACTURAS).getValues();
+  var ricos = hoja.getRange(2, 12, ultima - 1, 1).getRichTextValues();
+  var filas = [];
+  for (var i = 0; i < v.length; i++) {
+    var r = v[i];
+    if (!r[16]) continue;
+    var url = '';
+    try {
+      url = ricos[i][0] ? ricos[i][0].getLinkUrl() || '' : '';
+    } catch (e) {
+      url = '';
+    }
+    filas.push({
+      fila: i + 2,
+      idInterno: String(r[15] || ''),
+      proveedor: r[2],
+      numero: r[4] === '' ? '' : String(r[4]),
+      total: typeof r[8] === 'number' ? r[8] : null,
+      moneda: r[9],
+      url: url,
+      vence: r[16],
+      pagada: r[17],
+      aviso: r[18]
+    });
+  }
+  return filas;
+}
+
+// Devuelve { avisadas, enviado, destinatarios, motivo }.
+function enviarAvisosPago() {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(60000)) return { avisadas: 0, enviado: false, destinatarios: [], motivo: 'ocupado' };
+  try {
+    var libro = obtenerLibro();
+    asegurarHojaConfig(libro);
+    var config = leerConfig();
+    var destinatarios = listaCorreos(config.emailAvisos).filter(correoValido);
+    var hoja = asegurarHojaFacturas(libro);
+    var hoy = Utilities.formatDate(new Date(), zonaHoraria(), 'yyyy-MM-dd');
+    var pendientes = decidirAvisosPago(leerFilasParaPagos(hoja), hoy, config.diasAvisoPago);
+    if (!pendientes.length) return { avisadas: 0, enviado: false, destinatarios: destinatarios, motivo: 'nada' };
+    if (!destinatarios.length) {
+      registrar('AVISO', 'Hay ' + pendientes.length + ' pago(s) por avisar, pero «Correo de avisos» está vacío o no es un correo. No he enviado nada.');
+      return { avisadas: pendientes.length, enviado: false, destinatarios: [], motivo: 'sin_correo' };
+    }
+    try {
+      MailApp.sendEmail({
+        to: destinatarios.join(','),
+        subject: asuntoAvisoPago(pendientes),
+        body: textoAvisoPago(pendientes, libro.getUrl()),
+        name: 'Facturas en orden'
+      });
+    } catch (eCorreo) {
+      registrar('ERROR', 'No pude enviar el aviso de pagos: ' + eCorreo.message);
+      return { avisadas: pendientes.length, enviado: false, destinatarios: destinatarios, motivo: 'error' };
+    }
+    for (var i = 0; i < pendientes.length; i++) {
+      var p = pendientes[i];
+      // Compruebo que la fila sigue siendo la misma factura antes de marcarla.
+      var celdaId = hoja.getRange(p.fila, 16).getValue();
+      if (String(celdaId || '') !== p.idInterno) continue;
+      hoja.getRange(p.fila, 19).setValue(marcaAvisoPago(p.etapa, hoy));
+    }
+    registrar('OK', 'Aviso de pagos enviado a ' + destinatarios.join(', ') + ': ' + pendientes.map(function (p) {
+      return (p.proveedor || 'sin proveedor') + ' (' + textoCuandoVence(p.dias) + ')';
+    }).join('; ') + '.');
+    return { avisadas: pendientes.length, enviado: true, destinatarios: destinatarios, motivo: '' };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// Lo lanza el activador cada mañana.
+function avisosPagoAutomatico() {
+  var config = leerConfig();
+  if (!config.avisarVencimientos) {
+    Logger.log('Avisos de vencimiento desactivados en Config.');
+    return;
+  }
+  enviarAvisosPago();
+}
+
+function asegurarActivadorVencimientos() {
+  var triggers = ScriptApp.getProjectTriggers();
+  var hay = 0;
+  for (var i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'avisosPagoAutomatico') {
+      hay++;
+      if (hay > 1) ScriptApp.deleteTrigger(triggers[i]);
+    }
+  }
+  if (!hay) ScriptApp.newTrigger('avisosPagoAutomatico').timeBased().everyDays(1).atHour(8).create();
+  PropertiesService.getScriptProperties().setProperty('ACTIVADOR_VENCIMIENTOS', '1');
 }
 
 // ---------------------------------------------------------------------------

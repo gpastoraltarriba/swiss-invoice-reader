@@ -50,6 +50,8 @@ function configDefecto() {
     avisarPorEmail: true,
     correoGestor: '',
     resumenMensual: true,
+    avisarVencimientos: true,
+    diasAvisoPago: 3,
     enviarABexio: false,
     conectorBexio: '',
     modeloGemini: 'gemini-3.8-flash',
@@ -86,7 +88,10 @@ function columnasFacturas() {
     'Revisar',
     'Motivo',
     'Idioma',
-    'Id interno'
+    'Id interno',
+    'Vence',
+    'Pagada',
+    'Aviso de pago'
   ];
 }
 
@@ -103,6 +108,8 @@ function filasConfigInicial() {
     ['Conector bexio', '', 'Dirección del Conector bexio de Facturas en orden (termina en /exec). Es la misma para todos los clientes. Vacío = se usa un token personal de bexio.'],
     ['Enviar a bexio', 'NO', 'SI: cada factura nueva se sube también a la bandeja de entrada de bexio. Antes conecta bexio desde el menú Facturas en orden.'],
     ['Enviar resumen mensual', 'SI', 'SI: el día 1 de cada mes, a las 7:00, se envía el resumen del mes anterior con un CSV. NO: no se envía.'],
+    ['Avisar de vencimientos', 'SI', 'SI: cada mañana, a las 8:00, mandamos al «Correo de avisos» las facturas sin pagar que vencen pronto o ya han vencido. Marca la casilla Pagada cuando pagues una y dejamos de avisar.'],
+    ['Días de aviso antes del pago', 3, 'Con cuántos días de antelación avisamos de que vence una factura. Por defecto 3.'],
     ['Modelo de Gemini', 'gemini-3.8-flash', 'Modelo que lee las facturas. Cámbialo solo si sabes cuál quieres usar.'],
     ['Máximo por pasada', 5, 'Cuántas facturas se envían a Gemini como mucho cada 5 minutos. Así no te comes el cupo del plan gratis de golpe.'],
     ['Máximo por día', 60, 'Tope diario de llamadas a Gemini. Las que no quepan se quedan en Gmail y se intentan al día siguiente. Mira tu cupo real en Google AI Studio y baja este número si hace falta.'],
@@ -626,6 +633,8 @@ function parsearConfigPlana(filas) {
     avisarPorEmail: esSi(alguna(['AVISAR POR CORREO']), defecto.avisarPorEmail),
     correoGestor: alguna(['CORREO DEL GESTOR']) == null ? '' : String(alguna(['CORREO DEL GESTOR'])).trim(),
     resumenMensual: esSi(alguna(['ENVIAR RESUMEN MENSUAL']), defecto.resumenMensual),
+    avisarVencimientos: esSi(alguna(['AVISAR DE VENCIMIENTOS']), defecto.avisarVencimientos),
+    diasAvisoPago: Math.round(numeroEnRangoO(alguna(['DÍAS DE AVISO ANTES DEL PAGO', 'DIAS DE AVISO ANTES DEL PAGO']), defecto.diasAvisoPago, 0, 60)),
     enviarABexio: esSi(alguna(['ENVIAR A BEXIO']), defecto.enviarABexio),
     conectorBexio: alguna(['CONECTOR BEXIO']) == null ? '' : String(alguna(['CONECTOR BEXIO'])).trim(),
     modeloGemini: textoClave(['MODELO DE GEMINI'], defecto.modeloGemini),
@@ -725,6 +734,9 @@ function promptExtraccion() {
     '- tipo_mwst es el porcentaje: escribe 8.1 y no 0.081. Si hay varios tipos, rellena lineas_mwst con una línea por tipo e incluye también los totales (importe_neto, importe_mwst y total).',
     '- moneda: CHF o EUR.',
     '- idioma: código corto del idioma del documento (de, it, es, pt, fr o en).',
+    '- fecha_vencimiento: el día en que hay que pagar, en formato YYYY-MM-DD, solo si aparece una fecha concreta (Zahlbar bis, Fällig am, scadenza, vencimento, due date…).',
+    '- plazo_dias: si en vez de una fecha pone un plazo («zahlbar innert 30 Tagen», «30 Tage netto», «a 30 giorni»), el número de días. Si no hay plazo, null.',
+    '- pagada: true si el documento ya está pagado (ticket de caja, Quittung, pagado con tarjeta o en efectivo, «bezahlt», «pagato»). false si es una factura pendiente de pago. null si no se sabe.',
     '- confianza: un número de 0 a 1. Bájala si un dato no se lee o no cuadra.',
     '- nota: déjala vacía si todo está claro. Si algo es ilegible, ambiguo o no cuadra, explícalo en una frase corta.',
     '- No inventes datos. Si un campo no aparece, usa null.',
@@ -755,6 +767,9 @@ function construirEsquemaRespuesta() {
       importe_neto: { type: 'NUMBER', nullable: true, description: 'Base imponible total.' },
       importe_mwst: { type: 'NUMBER', nullable: true, description: 'Impuesto total.' },
       total: { type: 'NUMBER', nullable: true, description: 'Total a pagar, impuestos incluidos.' },
+      fecha_vencimiento: { type: 'STRING', nullable: true, description: 'Fecha límite de pago en formato YYYY-MM-DD, si aparece.' },
+      plazo_dias: { type: 'NUMBER', nullable: true, description: 'Plazo de pago en días desde la fecha de la factura, si aparece.' },
+      pagada: { type: 'BOOLEAN', nullable: true, description: 'true si ya está pagada (ticket o recibo), false si está pendiente.' },
       moneda: { type: 'STRING', nullable: true, description: 'CHF o EUR.' },
       idioma: { type: 'STRING', nullable: true, description: 'de, it, es, pt, fr o en.' },
       confianza: { type: 'NUMBER', nullable: true, description: 'De 0 a 1.' },
@@ -762,12 +777,14 @@ function construirEsquemaRespuesta() {
     },
     required: [
       'proveedor', 'fecha', 'numero_factura', 'lineas_mwst',
-      'importe_neto', 'importe_mwst', 'total', 'moneda',
+      'importe_neto', 'importe_mwst', 'total',
+      'fecha_vencimiento', 'plazo_dias', 'pagada', 'moneda',
       'idioma', 'confianza', 'nota'
     ],
     propertyOrdering: [
       'proveedor', 'fecha', 'numero_factura', 'lineas_mwst',
-      'importe_neto', 'importe_mwst', 'total', 'moneda',
+      'importe_neto', 'importe_mwst', 'total',
+      'fecha_vencimiento', 'plazo_dias', 'pagada', 'moneda',
       'idioma', 'confianza', 'nota'
     ]
   };
@@ -833,6 +850,8 @@ function extraccionVacia(mensaje) {
     idioma: null,
     confianza: null,
     nota: null,
+    vencimiento: null,
+    pagada: null,
     tiposMwst: [],
     lineas: [],
     error: mensaje || null
@@ -889,9 +908,10 @@ function normalizarExtraccion(json) {
   var numero = limpiarTexto(json.numero_factura != null ? json.numero_factura : json.numero);
   var nota = limpiarTexto(json.nota);
   var idioma = limpiarTexto(json.idioma);
+  var fecha = normalizarFechaIso(json.fecha);
   return {
     proveedor: proveedor || null,
-    fecha: normalizarFechaIso(json.fecha),
+    fecha: fecha,
     numero: numero || null,
     neto: neto,
     mwst: mwst,
@@ -900,6 +920,8 @@ function normalizarExtraccion(json) {
     idioma: idioma || null,
     confianza: confianza,
     nota: nota || null,
+    vencimiento: calcularVencimiento(fecha, json.fecha_vencimiento, json.plazo_dias),
+    pagada: normalizarPagada(json.pagada),
     tiposMwst: tipos,
     lineas: lineas,
     error: null
@@ -979,6 +1001,8 @@ function prepararFila(extraccion, meta, opciones, filasExistentes) {
     confianza: datos.confianza,
     nota: datos.nota,
     idioma: datos.idioma || null,
+    vencimiento: datos.vencimiento || null,
+    pagada: datos.pagada === true,
     tiposMwst: datos.tiposMwst || [],
     lineas: datos.lineas || [],
     textoTipoMwst: textoTipoMwst(datos.tiposMwst, datos.lineas),
@@ -1019,6 +1043,140 @@ function textoAviso(avisos) {
 
 function asuntoAviso(cantidad) {
   return 'Facturas para revisar (' + cantidad + ')';
+}
+
+// ---------------------------------------------------------------------------
+// Vencimientos: cuándo hay que pagar cada factura y a cuáles hay que avisar hoy.
+// Todo aquí es puro (sin Google) para poder probarlo con node --test.
+
+function normalizarPagada(valor) {
+  if (valor === true || valor === false) return valor;
+  var s = String(valor == null ? '' : valor).trim().toLowerCase();
+  if (s === 'true' || s === 'si' || s === 'sí' || s === 'yes' || s === 'verdadero') return true;
+  if (s === 'false' || s === 'no' || s === 'falso') return false;
+  return null;
+}
+
+function sumarDias(iso, dias) {
+  var normal = normalizarFechaIso(iso);
+  if (!normal || !esNumero(dias)) return null;
+  var p = normal.split('-');
+  var d = new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2]) + Math.round(dias), 12, 0, 0);
+  return fechaValida(d.getFullYear(), d.getMonth() + 1, d.getDate());
+}
+
+// Días de a hasta b (positivo si b es posterior). null si alguna fecha no vale.
+function diasEntre(isoA, isoB) {
+  var a = normalizarFechaIso(isoA);
+  var b = normalizarFechaIso(isoB);
+  if (!a || !b) return null;
+  var pa = a.split('-');
+  var pb = b.split('-');
+  var ta = Date.UTC(Number(pa[0]), Number(pa[1]) - 1, Number(pa[2]));
+  var tb = Date.UTC(Number(pb[0]), Number(pb[1]) - 1, Number(pb[2]));
+  return Math.round((tb - ta) / 86400000);
+}
+
+// Fecha concreta si la hay; si no, fecha de la factura + plazo en días.
+// Un vencimiento anterior a la factura o a más de un año se descarta: casi seguro es una mala lectura.
+function calcularVencimiento(fechaFactura, fechaVencimiento, plazoDias) {
+  var fecha = normalizarFechaIso(fechaFactura);
+  var vence = normalizarFechaIso(fechaVencimiento);
+  if (!vence) {
+    var plazo = typeof plazoDias === 'string' ? parseImporte(plazoDias) : plazoDias;
+    if (fecha && esNumero(plazo) && plazo >= 0 && plazo <= 365) vence = sumarDias(fecha, plazo);
+  }
+  if (!vence) return null;
+  if (fecha) {
+    var margen = diasEntre(fecha, vence);
+    if (margen < 0 || margen > 366) return null;
+  }
+  return vence;
+}
+
+// filas: [{ vence, pagada, aviso, ... }]. Devuelve las que hay que avisar hoy, con
+// { etapa: 'proxima' | 'vencida', dias } añadidos, ordenadas de la más urgente a la menos.
+// Cada factura recibe como mucho un aviso de «vence pronto» y otro de «vencida».
+// Las vencidas hace más de 30 días no se avisan (para no llenar el correo al instalarlo).
+function decidirAvisosPago(filas, hoyIso, diasAntes) {
+  var hoy = normalizarFechaIso(hoyIso);
+  var antes = esNumero(diasAntes) && diasAntes >= 0 ? diasAntes : 3;
+  var lista = [];
+  (filas || []).forEach(function (f) {
+    if (!f || normalizarPagada(f.pagada) === true) return;
+    var dias = diasEntre(hoy, f.vence);
+    if (dias === null) return;
+    var aviso = String(f.aviso || '');
+    var etapa = null;
+    if (dias < 0) {
+      if (dias >= -30 && aviso.indexOf('vencida') !== 0) etapa = 'vencida';
+    } else if (dias <= antes && !aviso) {
+      etapa = 'proxima';
+    }
+    if (!etapa) return;
+    var copia = {};
+    Object.keys(f).forEach(function (k) { copia[k] = f[k]; });
+    copia.etapa = etapa;
+    copia.dias = dias;
+    lista.push(copia);
+  });
+  lista.sort(function (a, b) { return a.dias - b.dias; });
+  return lista;
+}
+
+function marcaAvisoPago(etapa, hoyIso) {
+  return etapa + ' ' + (normalizarFechaIso(hoyIso) || '');
+}
+
+function textoCuandoVence(dias) {
+  if (dias === 0) return 'vence HOY';
+  if (dias === 1) return 'vence mañana';
+  if (dias > 1) return 'vence en ' + dias + ' días';
+  if (dias === -1) return 'venció ayer';
+  return 'venció hace ' + (-dias) + ' días';
+}
+
+function fechaCorta(iso) {
+  var normal = normalizarFechaIso(iso);
+  if (!normal) return '';
+  var p = normal.split('-');
+  return p[2] + '.' + p[1] + '.' + p[0];
+}
+
+function asuntoAvisoPago(lista) {
+  var items = lista || [];
+  var vencidas = items.filter(function (a) { return a.etapa === 'vencida'; }).length;
+  if (vencidas && vencidas === items.length) return 'Facturas vencidas sin pagar (' + items.length + ')';
+  if (vencidas) return 'Pagos que vencen pronto y vencidos (' + items.length + ')';
+  return 'Pagos que vencen pronto (' + items.length + ')';
+}
+
+function textoAvisoPago(lista, enlaceHoja) {
+  var items = lista || [];
+  var lineas = [
+    'Hola,',
+    '',
+    items.length === 1
+      ? 'Tienes 1 factura por pagar que necesita tu atención:'
+      : 'Tienes ' + items.length + ' facturas por pagar que necesitan tu atención:',
+    ''
+  ];
+  for (var i = 0; i < items.length; i++) {
+    var a = items[i];
+    var sinImporte = a.total === null || a.total === undefined || a.total === '';
+    var importe = sinImporte ? 'importe desconocido' : (formatoImporte(a.total) + ' ' + (a.moneda || '')).trim();
+    lineas.push((i + 1) + '. ' + (a.proveedor || 'Sin proveedor') + (a.numero ? ' — nº ' + a.numero : ''));
+    lineas.push('   ' + importe + ' · ' + textoCuandoVence(a.dias) + ' (' + fechaCorta(a.vence) + ')');
+    if (a.url) lineas.push('   Archivo: ' + a.url);
+    lineas.push('');
+  }
+  lineas.push(items.length === 1
+    ? 'Cuando la pagues, marca la casilla «Pagada» en la hoja y no te volveremos a avisar.'
+    : 'Cuando pagues cada una, marca su casilla «Pagada» en la hoja y no te volveremos a avisar de ella.');
+  if (enlaceHoja) lineas.push('Hoja: ' + enlaceHoja);
+  lineas.push('');
+  lineas.push('Facturas en orden');
+  return lineas.join('\n');
 }
 
 // ---------------------------------------------------------------------------
@@ -1313,7 +1471,7 @@ function validarClienteNuevo(datos) {
 // Propiedades del script que son de un cliente concreto y no deben pasar a otro.
 // GEMINI_API_KEY se queda: es la clave del servicio, la misma para todos.
 function propiedadesDeCliente() {
-  return ['BEXIO_TOKEN', 'BEXIO_CLIENTE', 'BEXIO_CLAVE', 'ID_HOJA', 'PAUSA_GEMINI', 'CUPOS_DIA', 'CUPOS_AVISADO', 'AVISO_CONFIG', 'ACTIVADOR_RESUMEN'];
+  return ['BEXIO_TOKEN', 'BEXIO_CLIENTE', 'BEXIO_CLAVE', 'ID_HOJA', 'PAUSA_GEMINI', 'CUPOS_DIA', 'CUPOS_AVISADO', 'AVISO_CONFIG', 'ACTIVADOR_RESUMEN', 'ACTIVADOR_VENCIMIENTOS'];
 }
 
 
@@ -1397,6 +1555,15 @@ if (typeof module !== 'undefined' && module.exports) {
     prepararFila: prepararFila,
     textoAviso: textoAviso,
     asuntoAviso: asuntoAviso,
+    normalizarPagada: normalizarPagada,
+    sumarDias: sumarDias,
+    diasEntre: diasEntre,
+    calcularVencimiento: calcularVencimiento,
+    decidirAvisosPago: decidirAvisosPago,
+    marcaAvisoPago: marcaAvisoPago,
+    textoCuandoVence: textoCuandoVence,
+    asuntoAvisoPago: asuntoAvisoPago,
+    textoAvisoPago: textoAvisoPago,
     formatoImporte: formatoImporte,
     formatoPorcentaje: formatoPorcentaje
   };
