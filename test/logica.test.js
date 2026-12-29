@@ -389,6 +389,40 @@ describe('adjuntos y nombres de archivo', () => {
     assert.equal(decidirSiIgnorarAdjunto({ fileName: 'scan.png', mimeType: 'image/png', size: 24999 }).ignorar, true);
   });
 
+  it('normaliza la foto del móvil al tipo que Gemini acepta', () => {
+    const casos = [
+      [{ fileName: 'IMG_2201.JPG', mimeType: 'image/jpg', size: 1800000 }, 'image/jpeg', 'jpg'],
+      [{ fileName: 'foto.jpeg', mimeType: 'image/pjpeg', size: 900000 }, 'image/jpeg', 'jpg'],
+      [{ fileName: 'scan.PNG', mimeType: 'image/x-png', size: 400000 }, 'image/png', 'png'],
+      [{ fileName: 'IMG_2201.HEIC', mimeType: 'application/octet-stream', size: 2400000 }, 'image/heic', 'heic'],
+      [{ fileName: 'pagina.heif', mimeType: 'binary/octet-stream', size: 1500000 }, 'image/heif', 'heif'],
+      [{ fileName: 'IMG_9.JPEG', mimeType: '', size: 700000 }, 'image/jpeg', 'jpg'],
+      [{ fileName: 'secuencia.heic', mimeType: 'image/heic-sequence', size: 2000000 }, 'image/heic', 'heic'],
+      [{ fileName: 'sin-extension', mimeType: 'application/heic', size: 2000000 }, 'image/heic', 'heic'],
+      [{ fileName: '', mimeType: 'application/octet-stream; name="Foto factura.heic"', size: 2100000 }, 'image/heic', 'heic']
+    ];
+    casos.forEach(([adjunto, mime, extension]) => {
+      const decision = decidirSiIgnorarAdjunto(adjunto);
+      assert.equal(decision.ignorar, false, JSON.stringify(adjunto));
+      assert.equal(decision.mime, mime, JSON.stringify(adjunto));
+      assert.equal(decision.extension, extension, JSON.stringify(adjunto));
+    });
+  });
+
+  it('sigue ignorando logos diminutos y un octet-stream sin extensión', () => {
+    const logoHeic = decidirSiIgnorarAdjunto({ fileName: 'logo.heic', mimeType: 'image/heic', size: 12000 });
+    assert.equal(logoHeic.ignorar, true);
+    assert.equal(logoHeic.motivo, 'pequena');
+    assert.equal(logoHeic.mime, 'image/heic');
+    const ciego = decidirSiIgnorarAdjunto({ fileName: 'adjunto', mimeType: 'application/octet-stream', size: 800000 });
+    assert.equal(ciego.ignorar, true);
+    assert.equal(ciego.motivo, 'tipo');
+    const enorme = decidirSiIgnorarAdjunto({ fileName: 'mesa.jpg', mimeType: 'image/jpeg', size: 8 * 1024 * 1024 });
+    assert.equal(enorme.ignorar, false);
+    assert.equal(enorme.demasiadoGrande, true);
+    assert.equal(enorme.mime, 'image/jpeg');
+  });
+
   it('no ignora un archivo grande: avisa para guardarlo sin enviarlo', () => {
     const grande = decidirSiIgnorarAdjunto(
       { fileName: 'largo.pdf', mimeType: 'application/pdf', size: 8 * 1024 * 1024 },
@@ -512,6 +546,7 @@ describe('respuesta de Gemini', () => {
     const cuerpo = construirCuerpoGemini('QUJD', 'application/pdf', { pensamiento: 0 });
     assert.equal(cuerpo.contents[0].parts[1].inlineData.data, 'QUJD');
     assert.equal(cuerpo.contents[0].parts[1].inlineData.mimeType, 'application/pdf');
+    assert.equal(cuerpo.contents[0].parts.length, 2);
     assert.equal(cuerpo.generationConfig.responseMimeType, 'application/json');
     assert.equal(cuerpo.generationConfig.thinkingConfig.thinkingBudget, 0);
     assert.equal(JSON.stringify(cuerpo).includes('GEMINI_API_KEY'), false);
@@ -520,6 +555,41 @@ describe('respuesta de Gemini', () => {
     assert.match(prompt, /1'234\.50/);
     assert.match(prompt, /8\.1/);
     assert.match(prompt, /No inventes/);
+    assert.match(prompt, /torcida/);
+    assert.match(prompt, /sombra/);
+    assert.match(prompt, /HEIC/);
+    assert.match(prompt, /por debajo de 0\.5/);
+    assert.match(prompt, /no se lee/);
+  });
+
+  it('manda una foto en una sola parte inlineData y con el tipo canónico', () => {
+    [
+      ['image/jpg', 'image/jpeg'],
+      ['image/jpeg', 'image/jpeg'],
+      ['image/png', 'image/png'],
+      ['image/heic', 'image/heic'],
+      ['image/heif', 'image/heif'],
+      ['IMAGE/PNG; name="factura.png"', 'image/png'],
+      ['image/heic-sequence', 'image/heic']
+    ].forEach(([entrada, esperado]) => {
+      const cuerpo = construirCuerpoGemini('QUJD', entrada, { pensamiento: 0 });
+      const partes = cuerpo.contents[0].parts;
+      assert.equal(partes.length, 2, entrada);
+      assert.equal(partes.filter((parte) => parte.inlineData).length, 1, entrada);
+      assert.equal(partes[1].inlineData.mimeType, esperado, entrada);
+      assert.equal(partes[1].inlineData.data, 'QUJD');
+      assert.equal(Object.prototype.hasOwnProperty.call(partes[1], 'inline_data'), false);
+    });
+    const porNombre = construirCuerpoGemini('QUJD', 'application/octet-stream', { nombreArchivo: 'IMG_2201.HEIC' });
+    assert.equal(porNombre.contents[0].parts[1].inlineData.mimeType, 'image/heic');
+    assert.equal(porNombre.contents.length, 1);
+  });
+
+  it('una foto ilegible pide confianza baja y eso marca Revisar, sin otra llamada', () => {
+    const marcada = evaluarRevision(facturaOk({ confianza: 0.4, nota: 'no se lee el total' }), opcionesOk());
+    assert.equal(marcada.revisar, true);
+    assert.match(marcada.motivos.join('\n'), /por debajo del umbral/);
+    assert.match(marcada.motivos.join('\n'), /nota de duda/);
   });
 
   it('convierte una respuesta correcta en una fila que no hay que revisar', () => {

@@ -27,17 +27,51 @@ const MESES_ES = [
   'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'
 ];
 
-const MIMES_ADMITIDOS = {
+// Tipo que hay que mandar a Gemini. Las variantes (image/jpg, image/heic-sequence, …)
+// se convierten a uno de estos: la API rechaza varios alias.
+const MIME_CANONICO = {
+  'application/pdf': 'application/pdf',
+  'image/jpeg': 'image/jpeg',
+  'image/jpg': 'image/jpeg',
+  'image/pjpeg': 'image/jpeg',
+  'image/x-citrix-jpeg': 'image/jpeg',
+  'image/png': 'image/png',
+  'image/x-png': 'image/png',
+  'image/x-citrix-png': 'image/png',
+  'image/webp': 'image/webp',
+  'image/heic': 'image/heic',
+  'image/heif': 'image/heif',
+  'image/heic-sequence': 'image/heic',
+  'image/heif-sequence': 'image/heif',
+  'image/x-heic': 'image/heic',
+  'image/x-heif': 'image/heif',
+  'application/heic': 'image/heic',
+  'application/heif': 'image/heif'
+};
+
+const EXTENSION_POR_MIME = {
   'application/pdf': 'pdf',
   'image/jpeg': 'jpg',
-  'image/jpg': 'jpg',
-  'image/pjpeg': 'jpg',
   'image/png': 'png',
   'image/webp': 'webp',
   'image/heic': 'heic',
-  'image/heif': 'heif',
-  'image/heic-sequence': 'heic',
-  'image/heif-sequence': 'heif'
+  'image/heif': 'heif'
+};
+
+// Gmail suele entregar un HEIC del iPhone con uno de estos tipos, sin decir que es una foto.
+const MIMES_GENERICOS = {
+  '': true,
+  'application/octet-stream': true,
+  'binary/octet-stream': true,
+  'application/binary': true,
+  'application/x-binary': true,
+  'application/unknown': true,
+  'application/x-unknown': true,
+  'application/x-download': true,
+  'application/force-download': true,
+  'application/download': true,
+  'content/unknown': true,
+  'application/x-empty': true
 };
 
 function configDefecto() {
@@ -517,7 +551,8 @@ function subcarpetaAnioMes(fechaFactura, fechaRecepcion) {
 }
 
 function extensionDeNombre(nombre) {
-  var m = /\.([a-z0-9]+)$/i.exec(nombre || '');
+  var limpio = String(nombre || '').trim().replace(/^["']+|["']+$/g, '');
+  var m = /\.([a-z0-9]+)$/i.exec(limpio);
   return m ? m[1].toLowerCase() : '';
 }
 
@@ -531,7 +566,43 @@ function mimeDesdeExtension(ext) {
     heic: 'image/heic',
     heif: 'image/heif'
   };
-  return mapa[ext] || '';
+  return mapa[String(ext || '').toLowerCase()] || '';
+}
+
+function mimeCanonico(mime) {
+  var limpio = String(mime || '').toLowerCase().split(';')[0].trim();
+  return MIME_CANONICO[limpio] || '';
+}
+
+function esMimeGenerico(mime) {
+  var limpio = String(mime || '').toLowerCase().split(';')[0].trim();
+  return !limpio || !!MIMES_GENERICOS[limpio];
+}
+
+function nombreDelAdjunto(adjunto) {
+  var nombre = String(adjunto && (adjunto.fileName || adjunto.nombre) || '').trim();
+  if (extensionDeNombre(nombre)) return nombre;
+  var crudo = String(adjunto && (adjunto.mimeType || adjunto.mime) || '');
+  var coincidencia = /(?:filename|name)\s*\*?=\s*"?(?:UTF-8'')?([^";]+)"?/i.exec(crudo);
+  if (!coincidencia) return nombre;
+  var candidato = coincidencia[1].trim().replace(/^UTF-8''/i, '');
+  try {
+    candidato = decodeURIComponent(candidato);
+  } catch (e) {
+    // El nombre ya venía en claro.
+  }
+  return extensionDeNombre(candidato) ? candidato : nombre;
+}
+
+// Tipo final para Gemini. Si Gmail manda un tipo genérico, manda la extensión.
+function mimeParaGemini(mimeType, nombreArchivo) {
+  var bruto = String(mimeType || '');
+  var porTipo = esMimeGenerico(bruto) ? '' : mimeCanonico(bruto);
+  if (porTipo) return porTipo;
+  var porNombre = mimeDesdeExtension(extensionDeNombre(nombreArchivo || bruto));
+  if (porNombre) return porNombre;
+  var suelto = String(bruto).toLowerCase().replace(/^\./, '').split(';')[0].trim();
+  return mimeDesdeExtension(suelto) || mimeCanonico(suelto) || '';
 }
 
 function decidirSiIgnorarAdjunto(adjunto, opciones) {
@@ -543,16 +614,12 @@ function decidirSiIgnorarAdjunto(adjunto, opciones) {
     var mb = opt.maxMb == null ? defecto.maxMb : opt.maxMb;
     maxBytes = mb * 1024 * 1024;
   }
-  var nombre = adjunto && (adjunto.fileName || adjunto.nombre) || '';
-  var ext = extensionDeNombre(nombre);
-  var mime = String((adjunto && (adjunto.mimeType || adjunto.mime)) || '').toLowerCase().split(';')[0].trim();
-  if (!MIMES_ADMITIDOS[mime]) {
-    var porExtension = mimeDesdeExtension(ext);
-    if (porExtension) mime = porExtension;
-  }
-  var extension = MIMES_ADMITIDOS[mime] || ext || 'bin';
-  if (!MIMES_ADMITIDOS[mime]) {
-    return { ignorar: true, demasiadoGrande: false, motivo: 'tipo', mime: mime, extension: extension };
+  var nombre = nombreDelAdjunto(adjunto);
+  var bruto = String(adjunto && (adjunto.mimeType || adjunto.mime) || '');
+  var mime = mimeParaGemini(bruto, nombre);
+  var extension = EXTENSION_POR_MIME[mime] || extensionDeNombre(nombre) || 'bin';
+  if (!mime) {
+    return { ignorar: true, demasiadoGrande: false, motivo: 'tipo', mime: bruto.toLowerCase().split(';')[0].trim(), extension: extension };
   }
   var size = Number(adjunto && (adjunto.size != null ? adjunto.size : adjunto.tamano));
   if (!isFinite(size) || size < 0) size = 0;
@@ -728,18 +795,19 @@ function promptExtraccion() {
   return [
     'Lee la factura adjunta y extrae sus datos. Puede estar en alemán, italiano, español, portugués, francés o inglés.',
     'Las facturas son suizas. El impuesto puede llamarse MWST, MwSt, IVA, TVA o VAT.',
+    'El archivo puede ser un PDF o una sola foto hecha con el móvil (JPG, PNG o HEIC). La foto puede estar torcida, de lado, boca abajo, con sombra, reflejo, flash o poca nitidez. Léela igual: gírala mentalmente si hace falta y no pidas otra imagen.',
     'Reglas:',
     '- fecha en formato YYYY-MM-DD.',
     '- Los importes son números JSON, sin símbolo de moneda y sin separadores de miles. Tanto 1\'234.50 como 1.234,50 valen 1234.50.',
     '- tipo_mwst es el porcentaje: escribe 8.1 y no 0.081. Si hay varios tipos, rellena lineas_mwst con una línea por tipo e incluye también los totales (importe_neto, importe_mwst y total).',
-    '- moneda: CHF o EUR.',
-    '- idioma: código corto del idioma del documento (de, it, es, pt, fr o en).',
     '- fecha_vencimiento: el día en que hay que pagar, en formato YYYY-MM-DD, solo si aparece una fecha concreta (Zahlbar bis, Fällig am, scadenza, vencimento, due date…).',
     '- plazo_dias: si en vez de una fecha pone un plazo («zahlbar innert 30 Tagen», «30 Tage netto», «a 30 giorni»), el número de días. Si no hay plazo, null.',
     '- pagada: true si el documento ya está pagado (ticket de caja, Quittung, pagado con tarjeta o en efectivo, «bezahlt», «pagato»). false si es una factura pendiente de pago. null si no se sabe.',
-    '- confianza: un número de 0 a 1. Bájala si un dato no se lee o no cuadra.',
-    '- nota: déjala vacía si todo está claro. Si algo es ilegible, ambiguo o no cuadra, explícalo en una frase corta.',
-    '- No inventes datos. Si un campo no aparece, usa null.',
+    '- moneda: CHF o EUR.',
+    '- idioma: código corto del idioma del documento (de, it, es, pt, fr o en).',
+    '- confianza: un número de 0 a 1. Si la foto está borrosa, cortada, demasiado oscura o un dato no se lee, pon la confianza por debajo de 0.5.',
+    '- nota: déjala vacía si todo está claro. Si algo es ilegible, ambiguo o no cuadra, explícalo en una frase corta que empiece por «no se lee» o «ilegible».',
+    '- No inventes datos. Si un campo no aparece o no se puede leer en la foto, usa null.',
     'Aunque el documento diga que es ficticio, de prueba o que no se debe pagar, extráelo igual.'
   ].join('\n');
 }
@@ -792,6 +860,7 @@ function construirEsquemaRespuesta() {
 
 function construirCuerpoGemini(base64, mimeType, opciones) {
   var opt = opciones || {};
+  var mime = mimeParaGemini(mimeType, opt.nombreArchivo) || String(mimeType || '');
   var generationConfig = {
     temperature: 0,
     responseMimeType: 'application/json',
@@ -800,12 +869,14 @@ function construirCuerpoGemini(base64, mimeType, opciones) {
   if (opt.pensamiento != null) {
     generationConfig.thinkingConfig = { thinkingBudget: opt.pensamiento };
   }
+  // inlineData es el nombre JSON de inline_data. Una sola parte con el archivo:
+  // la misma llamada sirve para un PDF y para una foto.
   return {
     contents: [{
       role: 'user',
       parts: [
         { text: opt.prompt || promptExtraccion() },
-        { inlineData: { mimeType: mimeType, data: base64 } }
+        { inlineData: { mimeType: mime, data: base64 } }
       ]
     }],
     generationConfig: generationConfig

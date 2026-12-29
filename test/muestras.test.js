@@ -4,6 +4,7 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
+const { decidirSiIgnorarAdjunto } = require('../src/Logica.gs');
 
 const dir = path.join(__dirname, '..', 'samples');
 
@@ -42,5 +43,23 @@ describe('facturas de prueba', () => {
     assert.match(keller, /999\.00/);
     assert.match(keller, /ERROR DELIBERADO/);
     assert.match(keller, /540\.50/);
+  });
+
+  it('la foto de García es un JPEG aceptable para el filtro', () => {
+    const buf = fs.readFileSync(path.join(dir, 'factura-es-garcia-foto.jpg'));
+    assert.equal(buf[0], 0xff);
+    assert.equal(buf[1], 0xd8);
+    assert.equal(buf[2], 0xff);
+    assert.ok(buf.length > 25000);
+    assert.ok(buf.length < 7 * 1024 * 1024);
+    const decision = decidirSiIgnorarAdjunto({
+      fileName: 'factura-es-garcia-foto.jpg',
+      mimeType: 'application/octet-stream',
+      size: buf.length
+    });
+    assert.equal(decision.ignorar, false);
+    assert.equal(decision.demasiadoGrande, false);
+    assert.equal(decision.mime, 'image/jpeg');
+    assert.equal(decision.extension, 'jpg');
   });
 });
