@@ -1,96 +1,100 @@
-# Facturas en orden
+# Swiss Invoice Reader
 
-Llega una factura a una cuenta de Gmail (una foto o un PDF). Cada pocos minutos, un script de Google la lee, la guarda en Drive y añade una fila en una hoja de cálculo. Si algo no cuadra, la fila queda marcada para que la mires tú.
+Small businesses forward their invoices to a Gmail inbox. Every five minutes a Google Apps Script picks up new attachments, has Gemini read them, files the document in Drive and adds a row to a spreadsheet. Rows that don't add up are flagged in red for a human to check.
 
-No hay servidor tuyo ni un servicio de pago obligatorio. Todo corre dentro de la cuenta de Google que elijas. Quien lee la factura es Gemini, el modelo de Google.
+Built for Swiss small businesses: invoices in German, Italian, French, Spanish, Portuguese or English, Swiss VAT (MWST / IVA / TVA) and Swiss number formats such as `1'234.50`.
 
-La hoja, los menús y esta documentación están en español. Las facturas pueden estar en alemán, italiano, español, portugués, francés o inglés: es lo habitual en Suiza (MWST, IVA, TVA).
+> The spreadsheet, menus and in-code names are in Spanish, the language of the first users. A Spanish version of this README is in [README.es.md](README.es.md).
 
-## Qué hace, en orden
+## The problem
 
-1. Busca en la bandeja de entrada correos con adjuntos que todavía no tengan la etiqueta `facturas-procesadas`.
-2. Se salta las imágenes diminutas (logos y firmas del correo). Se queda con PDF, JPG, PNG, WEBP y HEIC.
-3. Envía el archivo a Gemini y le pide los datos en JSON: proveedor, fecha, número, neto, tipos de MWST, impuesto, total, fecha de vencimiento o plazo de pago, si ya está pagada, moneda, idioma y una confianza de 0 a 1.
-4. Comprueba él solo si la fila hay que revisarla. Las reglas están más abajo y son las mismas que ejecutan los tests.
-5. Guarda el archivo en Drive, en una subcarpeta `AAAA-MM`, con un nombre como `2026-11-05_Muller_Holz_AG_2026-0142.pdf`.
-6. Añade una fila. Si hay que revisarla, marca la casilla y la fila se pone roja, con todos los motivos juntos.
-7. Si lo has pedido, te manda un correo con el resumen.
-8. Cada mañana, a las 8:00, avisa por correo de las facturas sin pagar que vencen en los próximos días (3, de serie) y, una vez más, de las que ya han vencido. Deja de avisar en cuanto marcas la casilla «Pagada».
+Owners of small businesses get invoices and receipts as PDFs, email attachments and phone photos. Each month someone types them into a spreadsheet for the accountant (*Treuhänder*): supplier, date, number, net amount, VAT rate, VAT, total. It is slow, easy to get wrong, and payment deadlines get missed.
 
-Si Gemini falla por estar saturado (error 429 o 5xx), espera y lo reintenta. Si sigue sin poder, deja el correo sin etiqueta para probarlo en la siguiente pasada. Si el fallo es definitivo, igual guarda el archivo, escribe la fila con el motivo y etiqueta el correo como error para no intentarlo en bucle.
+## What it does
 
-## Cómo está montado
+1. Finds Gmail messages with attachments that are not yet labelled `facturas-procesadas`.
+2. Skips tiny images (logos, signatures) and keeps PDF, JPG, PNG, WEBP and HEIC files, including phone photos that Gmail delivers with a generic file type.
+3. Sends each file to Gemini and asks for structured JSON: supplier, date, invoice number, net, VAT rates, VAT, total, due date or payment terms, whether it is already paid, currency, language and a confidence score from 0 to 1.
+4. Runs its own validation rules (below) and decides whether the row needs review.
+5. Saves the file to Drive in a `YYYY-MM` folder, with a name like `2026-11-05_Muller_Holz_AG_2026-0142.pdf`.
+6. Appends a row to the sheet. Flagged rows turn red and list every reason.
+7. Optionally emails a summary, sends a monthly CSV report, and every morning at 08:00 warns about unpaid invoices that are due soon or overdue.
+8. Optionally uploads the invoices to [bexio](https://www.bexio.com/), a Swiss accounting tool, through a separate OAuth connector.
 
-No hay una web ni una base de datos aparte.
+If Gemini is overloaded (HTTP 429 or 5xx), the email stays unlabelled and is picked up on a later run. If the daily quota is used up, processing pauses until it resets, and the menu has an option to resume. Permanent failures are recorded with their reason and labelled as errors, so nothing loops forever.
 
-- **Gmail** recibe las facturas. Lo más limpio es una cuenta solo para esto: reenvías allí cada factura.
-- **Apps Script** es el programa. Vive pegado a la hoja de cálculo y se despierta solo cada 5 minutos.
-- **Gemini** lee la foto o el PDF. La clave va en las propiedades del script (`GEMINI_API_KEY`), nunca en el código.
-- **Drive** guarda el archivo.
-- **La hoja** es el listado, la configuración y un registro de lo que va pasando.
+## How it works
 
-La parte que decide si una fila se revisa (números suizos, duplicados, tipos de MWST) está en `src/Logica.gs`. No llama a Google. Por eso se puede probar en el ordenador, sin clave y sin cuenta.
+```mermaid
+flowchart LR
+    A[Invoice email<br/>PDF or photo] --> B[Gmail inbox]
+    B -->|every 5 min| C[Apps Script<br/>Servicios.gs]
+    C -->|file| D[Gemini API]
+    D -->|JSON| C
+    C --> E[Validation rules<br/>Logica.gs]
+    E --> F[Google Sheet<br/>one row per invoice]
+    C --> G[Google Drive<br/>YYYY-MM folders]
+    F --> H[Email: alerts, due dates,<br/>monthly CSV]
+    F -.optional.-> I[bexio connector<br/>OAuth web app]
+```
 
-`src/Servicios.gs` habla con Gmail, Drive, la hoja y Gemini. `src/Menu.gs` es el menú «Facturas en orden» y la instalación (`setup`).
+There is no server and no database: everything runs inside the Google account that owns the sheet.
 
-## La columna Revisar
+| Part | Role |
+| --- | --- |
+| `src/Logica.gs` | Pure logic: Swiss and European number parsing, dates, duplicate detection, review rules, the shape of the JSON. Makes no Google calls, so it is tested locally. |
+| `src/Servicios.gs` | Talks to Gmail, Drive, the sheet and the Gemini API. |
+| `src/Menu.gs` | The sheet menu, `setup`, and the 5-minute and daily triggers. |
+| `conector-bexio/` | Standalone Apps Script web app: the single OAuth redirect registered with bexio, shared by every client sheet. |
+| `test/`, `conector-bexio/test/` | Tests with Node's built-in `node:test`. |
+| `samples/` | Five invented invoices in four languages, one with a wrong total on purpose, plus a phone photo. |
 
-Una fila se marca, y se pone roja, si pasa **cualquiera** de estas cosas. Si pasan varias, el motivo las lista todas:
+## Why the model isn't trusted blindly
 
-- El neto más el MWST no da el total (de serie, con 5 céntimos de margen).
-- Hay un tipo de MWST que no es 8,1 %, 2,6 % ni 3,8 %. El 0 % también se marca, aunque a veces sea una exención de verdad.
-- Ya existe la misma factura: mismo proveedor (da igual mayúsculas, espacios y sufijos como AG, GmbH, SA o Sagl), mismo número y mismo total.
-- Falta la fecha o el proveedor.
-- La fecha de la factura no cae en el mismo mes que la fecha del correo.
-- La confianza de Gemini está por debajo de 0,7, o la nota dice que algo no está claro.
-- La moneda no es CHF ni EUR, o directamente no se pudo leer el archivo.
+The LLM reads the document; deterministic code decides whether the result is believable. A row is flagged when **any** of these is true:
 
-Los números y la lista de tipos se cambian en la pestaña Config. El detalle de cada columna está en [PLANTILLA.md](PLANTILLA.md).
+- Net + VAT doesn't equal the total (5 cent tolerance by default).
+- A VAT rate is not one of the Swiss rates 8.1 %, 2.6 % or 3.8 % (0 % is always flagged).
+- The same invoice already exists: same supplier (ignoring case, spacing and suffixes such as AG, GmbH, SA or Sagl), same number and same total.
+- The date or the supplier is missing.
+- The invoice date is not in the same month as the email.
+- Gemini's confidence is below 0.7, or its note says something is unclear.
+- The currency is not CHF or EUR, or the file could not be read.
 
-## Cuánto cuesta, y qué pasa con los datos
+Thresholds and allowed rates are editable in the sheet's Config tab. The same rules are covered by the tests.
 
-Gmail, Drive, la hoja y Apps Script no se pagan para este uso.
+## Run the tests
 
-Gemini tiene un **plan gratis** con un tope de peticiones. Ese tope cambia y no es el mismo en todas las cuentas: míralo en [Google AI Studio](https://aistudio.google.com/apikey), en los límites del proyecto, y en la [página de límites](https://ai.google.dev/gemini-api/docs/rate-limits). El script, de serie, manda como mucho 5 facturas cada 5 minutos y 60 al día, con 4 segundos entre una y otra, y reintenta si Google responde «demasiadas peticiones». Si tu cuenta permite menos, baja «Máximo por pasada» y «Máximo por día» en Config.
-
-Sobre los datos, lee las condiciones vigentes y decide tú. No es un consejo legal. El texto que importa está en las [condiciones adicionales de la API de Gemini](https://ai.google.dev/gemini-api/terms) (apartado de cómo Google usa tus datos) y en los [precios](https://ai.google.dev/gemini-api/docs/pricing).
-
-En resumen, tal como están escritas ahora:
-
-- En el plan gratis, fuera del Espacio Económico Europeo, Suiza y Reino Unido, Google puede usar lo que envías (la factura y la respuesta) para mejorar sus productos. Una persona de Google también puede llegar a verlo para revisar la calidad. No mandes por esa vía datos que no quieras que salgan de tus manos.
-- Si la cuenta está en España, en Suiza o en el Reino Unido, esas mismas condiciones dicen que se aplican las reglas del servicio de pago aunque el cupo sea gratis: Google no usa esos contenidos para mejorar sus productos. Aun así, dicen también que, si pones esta herramienta a disposición de otras personas en España, Suiza o el Reino Unido, tienes que usar el servicio de pago.
-- En el servicio de pago, Google no usa las facturas para mejorar sus productos. El precio publicado de `gemini-2.5-flash` es del orden de 0,30 USD por millón de tokens de entrada y 2,50 USD por millón de salida. Una factura normal se queda por debajo de 1 céntimo. El script pide a Gemini que no «piense» de más (presupuesto 0) para que la llamada sea corta. El precio puede cambiar: míralo en la página de precios antes de activar la facturación.
-
-Activar la facturación es decisión tuya. Para una prueba con las facturas inventadas de `samples/` el plan gratis basta. Para facturas reales de un cliente, activa la facturación.
-
-## Probar la lógica en el ordenador
-
-Hace falta Node 18 o más nuevo. No instala nada y no llama a Gemini.
+Requires Node 18 or newer. No install, no API key, no Google account.
 
 ```bash
 node --test
 ```
 
-Eso cubre los formatos de importe suizo y europeo (`1'234.50`, `1.234,50`), cada regla de Revisar, los duplicados y una respuesta de Gemini simulada.
+98 tests cover Swiss and European amount formats (`1'234.50`, `1.234,50`), every review rule, duplicates, file-type handling for phone photos, due-date reminders, the monthly summary, the bexio connector and a simulated Gemini response.
 
-Para volver a generar los PDF de ejemplo:
+## Install it in a Google account
 
-```bash
-node scripts/generar-muestras.js
-```
+Step-by-step guide (in Spanish): [GUIA-INSTALACION.md](GUIA-INSTALACION.md). In short: create a sheet, paste the code (or use [clasp](https://github.com/google/clasp) with `.clasp.json.example`), store `GEMINI_API_KEY` in the script properties, run `setup` and forward one of the sample invoices. The sheet columns and settings are described in [PLANTILLA.md](PLANTILLA.md).
 
-## Archivos
+The API key lives only in the script properties, never in the code or the repository.
 
-| Archivo | Para qué |
-| --- | --- |
-| `src/Logica.gs` | Números, fechas, duplicados, reglas de Revisar y la forma del JSON. Sin Google. |
-| `src/Servicios.gs` | Gmail, Drive, la hoja y la llamada a Gemini. |
-| `src/Menu.gs` | Menú, `setup` y el activador de 5 minutos. |
-| `src/appsscript.json` | Zona horaria, permisos y runtime. |
-| `.clasp.json.example` | Plantilla de clasp, sin identificadores reales. |
-| `test/` | Tests con `node:test`. |
-| `samples/` | Cinco facturas PDF inventadas. |
-| `GUIA-INSTALACION.md` | Instalación paso a paso, también para duplicarla por cliente. |
-| `PLANTILLA.md` | Columnas de la hoja y pestaña Config. |
+## Limitations
 
-Cómo instalarlo en una cuenta de Google: [GUIA-INSTALACION.md](GUIA-INSTALACION.md).
+- Spanish-only interface and Spanish identifiers in the code.
+- Extraction quality depends on the model; that is why every row goes through the review rules instead of being trusted.
+- Tied to Google: Gmail, Drive, Sheets and Apps Script quotas apply.
+- Gemini's free tier has rate limits and, in some regions, allows Google to use submitted data. For real client invoices the paid tier should be used; see [Gemini API terms](https://ai.google.dev/gemini-api/terms).
+- One sheet per business; there is no multi-tenant web app.
+- The bexio upload needs your own bexio OAuth app (client ID and secret).
+
+## What I learned
+
+- **Test demand before building.** I took this from idea to a working product, then contacted more than 100 Swiss businesses and found no customers. Talking to users first would have saved most of the build.
+- **Keep the logic pure.** Putting every rule in a file with no Google calls made it possible to test the important part offline, fast, and without credentials.
+- **Real installations find real bugs.** The first install in a real Google account surfaced problems the tests had not: the default model returned 404 for new accounts, `getLastRow()` counted the empty checkbox rows so new invoices landed at the bottom of the sheet, replies in already-processed threads were missed, and the API key was being sent in the URL instead of a header. Each fix came with new tests.
+- **Real-world files are messy.** Gmail can deliver iPhone photos as `application/octet-stream`, and Gemini rejects several MIME aliases, so the script normalizes file types before calling the API.
+
+## Status
+
+Feature-complete and tested. It has no paying customers and is kept as a portfolio project.
