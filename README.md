@@ -1,5 +1,7 @@
 # Swiss Invoice Reader
 
+[![Tests](https://github.com/gpastoraltarriba/swiss-invoice-reader/actions/workflows/test.yml/badge.svg)](https://github.com/gpastoraltarriba/swiss-invoice-reader/actions/workflows/test.yml)
+
 Small businesses forward their invoices to a Gmail inbox. Every five minutes a Google Apps Script picks up new attachments, has Gemini read them, files the document in Drive and adds a row to a spreadsheet. Rows that don't add up are flagged in red for a human to check.
 
 Built for Swiss small businesses: invoices in German, Italian, French, Spanish, Portuguese or English, Swiss VAT (MWST / IVA / TVA) and Swiss number formats such as `1'234.50`.
