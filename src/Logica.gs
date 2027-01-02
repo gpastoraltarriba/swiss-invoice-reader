@@ -398,6 +398,28 @@ function buscarDuplicado(factura, filas, tolerancia) {
   return null;
 }
 
+// Una factura corregida suele llegar con el mismo número y otro total (una línea añadida,
+// otro tipo de MWST). No es un duplicado, pero contarla dos veces dobla el gasto del mes.
+// No decidimos cuál vale: devolvemos la fila anterior para que una persona lo revise.
+function buscarPosibleCorreccion(factura, filas, tolerancia) {
+  var prov = normalizarProveedor(factura.proveedor);
+  var num = normalizarNumeroFactura(factura.numero);
+  var total = numeroDeFactura(factura.total);
+  if (!prov || !num || total === null) return null;
+  var tol = tolerancia == null ? 0.05 : tolerancia;
+  var lista = filas || [];
+  for (var i = 0; i < lista.length; i++) {
+    var fila = lista[i];
+    if (!fila) continue;
+    if (normalizarProveedor(fila.proveedor) !== prov) continue;
+    if (normalizarNumeroFactura(fila.numero) !== num) continue;
+    var totalFila = numeroDeFactura(fila.total);
+    if (totalFila === null) continue;
+    if (Math.abs(redondear(totalFila, 2) - redondear(total, 2)) > tol) return fila;
+  }
+  return null;
+}
+
 function textoPresente(valor) {
   return valor !== null && valor !== undefined && String(valor).trim() !== '';
 }
@@ -513,6 +535,20 @@ function evaluarRevision(factura, opciones, filasExistentes) {
       'Posible duplicado: ya hay una factura de «' + (duplicado.proveedor || f.proveedor) +
       '» con el número «' + (duplicado.numero || f.numero) + '» y el mismo total.'
     );
+  }
+  if (!duplicado) {
+    var anterior = buscarPosibleCorreccion({
+      proveedor: f.proveedor,
+      numero: f.numero,
+      total: total
+    }, filasExistentes || [], tolerancia);
+    if (anterior) {
+      motivos.push(
+        'Posible corrección: ya hay una factura de «' + (anterior.proveedor || f.proveedor) +
+        '» con el número «' + (anterior.numero || f.numero) + '» y un total de ' +
+        formatoImporte(numeroDeFactura(anterior.total)) + '. Si esta la corrige, borra o corrige la fila anterior para no contarla dos veces.'
+      );
+    }
   }
 
   return { revisar: motivos.length > 0, motivos: motivos };
@@ -1604,6 +1640,7 @@ if (typeof module !== 'undefined' && module.exports) {
     importesCuadran: importesCuadran,
     tipoPermitido: tipoPermitido,
     buscarDuplicado: buscarDuplicado,
+    buscarPosibleCorreccion: buscarPosibleCorreccion,
     evaluarRevision: evaluarRevision,
     unirMotivos: unirMotivos,
     sanitizarNombre: sanitizarNombre,

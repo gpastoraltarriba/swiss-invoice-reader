@@ -58,6 +58,7 @@ The LLM reads the document; deterministic code decides whether the result is bel
 - Net + VAT doesn't equal the total (5 cent tolerance by default).
 - A VAT rate is not one of the Swiss rates 8.1 %, 2.6 % or 3.8 % (0 % is always flagged).
 - The same invoice already exists: same supplier (ignoring case, spacing and suffixes such as AG, GmbH, SA or Sagl), same number and same total.
+- A corrected version may have arrived: same supplier and number as an earlier row, but a different total. The row quotes the earlier total so a person can drop the outdated one.
 - The date or the supplier is missing.
 - The invoice date is not in the same month as the email.
 - Gemini's confidence is below 0.7, or its note says something is unclear.
@@ -73,7 +74,7 @@ Requires Node 18 or newer. No install, no API key, no Google account.
 node --test
 ```
 
-98 tests cover Swiss and European amount formats (`1'234.50`, `1.234,50`), every review rule, duplicates, file-type handling for phone photos, due-date reminders, the monthly summary, the bexio connector and a simulated Gemini response.
+101 tests cover Swiss and European amount formats (`1'234.50`, `1.234,50`), every review rule, duplicates, file-type handling for phone photos, due-date reminders, the monthly summary, the bexio connector and a simulated Gemini response.
 
 ## Install it in a Google account
 

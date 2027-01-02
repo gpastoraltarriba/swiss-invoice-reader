@@ -40,6 +40,7 @@ Una fila se marca, y se pone roja, si pasa **cualquiera** de estas cosas. Si pas
 - El neto más el MWST no da el total (de serie, con 5 céntimos de margen).
 - Hay un tipo de MWST que no es 8,1 %, 2,6 % ni 3,8 %. El 0 % también se marca, aunque a veces sea una exención de verdad.
 - Ya existe la misma factura: mismo proveedor (da igual mayúsculas, espacios y sufijos como AG, GmbH, SA o Sagl), mismo número y mismo total.
+- Puede haber llegado una versión corregida: mismo proveedor y número que una fila anterior, pero otro total. El motivo cita el total anterior para que una persona quite la fila que sobra.
 - Falta la fecha o el proveedor.
 - La fecha de la factura no cae en el mismo mes que la fecha del correo.
 - La confianza de Gemini está por debajo de 0,7, o la nota dice que algo no está claro.

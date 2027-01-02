@@ -14,6 +14,7 @@ const {
   normalizarNumeroFactura,
   evaluarRevision,
   buscarDuplicado,
+  buscarPosibleCorreccion,
   importesCuadran,
   notaIndicaDuda,
   decidirSiIgnorarAdjunto,
@@ -247,6 +248,33 @@ describe('Regla: duplicados', () => {
   it('acepta unos céntimos de diferencia dentro de la tolerancia', () => {
     assert.ok(buscarDuplicado(facturaOk({ total: 1081.04 }), ya, 0.05));
     assert.equal(buscarDuplicado(facturaOk({ total: 1081.2 }), ya, 0.05), null);
+  });
+});
+
+describe('Regla: posible corrección', () => {
+  const ya = [{ proveedor: 'Müller Holz AG', numero: '2026-0142', total: 1081 }];
+
+  it('marca una factura con el mismo proveedor y número pero otro total, y cita el total anterior', () => {
+    const corregida = facturaOk({ neto: 1100, mwst: 89.1, total: 1189.1 });
+    const resultado = evaluarRevision(corregida, opcionesOk(), ya);
+    assert.equal(resultado.revisar, true);
+    const texto = resultado.motivos.join('\n');
+    assert.match(texto, /Posible corrección/);
+    assert.match(texto, /1\.081,00/);
+    assert.doesNotMatch(texto, /Posible duplicado/);
+  });
+
+  it('no la confunde con un duplicado ni con otra factura', () => {
+    assert.equal(buscarPosibleCorreccion(facturaOk(), ya, 0.05), null);
+    assert.equal(buscarPosibleCorreccion(facturaOk({ total: 1081.04 }), ya, 0.05), null);
+    assert.equal(buscarPosibleCorreccion(facturaOk({ numero: '2026-0143', total: 1189.1 }), ya, 0.05), null);
+    assert.equal(buscarPosibleCorreccion(facturaOk({ proveedor: 'Keller Druck AG', total: 1189.1 }), ya, 0.05), null);
+    assert.equal(buscarPosibleCorreccion(facturaOk({ numero: '', total: 1189.1 }), [{ proveedor: 'Müller Holz AG', numero: '', total: 1081 }], 0.05), null);
+  });
+
+  it('se aplica justo fuera de la tolerancia', () => {
+    assert.ok(buscarPosibleCorreccion(facturaOk({ total: 1081.06 }), ya, 0.05));
+    assert.equal(buscarPosibleCorreccion(facturaOk({ total: 1081.05 }), ya, 0.05), null);
   });
 });
 
